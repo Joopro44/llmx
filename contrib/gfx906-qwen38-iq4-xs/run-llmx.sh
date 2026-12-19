@@ -18,15 +18,17 @@
 #   LLMX_BIN         host path to the gfx906 llmx binary
 #   LLMX_IMAGE       runtime image (ROCm 10.1 gfx906)
 #   STRATA_CONTAINER container to stop while llmx runs
+#   PROFILE          layer (default) or tp2 (short-context speed profile)
 #   LAYER_SHARES     layers per card (default 25,23: card 0 gets the embedding,
 #                    card 1 the output head; this balances bytes)
 #   DTYPE            default int8
-#   KV_TOKENS        default 8192 for generate/bench; serve auto-fits unless set
-#   UBATCH           default 512
+#   KV_TOKENS        generate/bench default 30720 (layer) or 4096 (tp2);
+#                    serve auto-fits unless set
+#   UBATCH           default 512 (layer) or 32 (tp2)
 #   N_CPU_MOE        default 0; set 1.. to move the first N layers' experts to RAM
-#   TENSOR_WIDTH     default 1 (layer split); 2 is refused with N_CPU_MOE > 0
+#   TENSOR_WIDTH     default 1 (layer) or 2 (tp2); refused with N_CPU_MOE > 0
 #   PORT             default 8090 (serve)
-#   CTX_SIZE         default 16384 (serve)
+#   CTX_SIZE         serve default 30720 (layer) or 4096 (tp2)
 
 set -euo pipefail
 
@@ -41,19 +43,38 @@ LLMX_IMAGE="${LLMX_IMAGE:-audio906/rocm-gfx906:10.1-build}"
 STRATA_CONTAINER="${STRATA_CONTAINER:-strata-gfx906}"
 GPU_HIP_IDS="${GPU_HIP_IDS:-1,3}"
 
-LAYER_SHARES="${LAYER_SHARES:-25,23}"
+PROFILE="${PROFILE:-layer}"
 DTYPE="${DTYPE:-int8}"
 KV_TOKENS="${KV_TOKENS:-}"
-UBATCH="${UBATCH:-512}"
 N_CPU_MOE="${N_CPU_MOE:-0}"
-TENSOR_WIDTH="${TENSOR_WIDTH:-1}"
 LOAD_MODE="${LOAD_MODE:-auto}"
 LOOKUP_STORAGE="${LOOKUP_STORAGE:-file}"
 PORT="${PORT:-8090}"
-CTX_SIZE="${CTX_SIZE:-16384}"
 HOST_CACHE="${HOST_CACHE:-8g}"
 
 die() { echo "run-llmx: $*" >&2; exit 1; }
+
+case "$PROFILE" in
+  layer)
+    TENSOR_WIDTH="${TENSOR_WIDTH:-1}"
+    ;;
+  tp2)
+    TENSOR_WIDTH="${TENSOR_WIDTH:-2}"
+    ;;
+  *)
+    die "unknown PROFILE=$PROFILE (use layer or tp2)"
+    ;;
+esac
+if (( TENSOR_WIDTH > 1 )); then
+  UBATCH="${UBATCH:-32}"
+  KV_DEFAULT="${KV_DEFAULT:-4096}"
+  CTX_SIZE="${CTX_SIZE:-4096}"
+else
+  LAYER_SHARES="${LAYER_SHARES:-25,23}"
+  UBATCH="${UBATCH:-512}"
+  KV_DEFAULT="${KV_DEFAULT:-30720}"
+  CTX_SIZE="${CTX_SIZE:-30720}"
+fi
 
 [[ -f "$LLMX_BIN" ]] || die "missing $LLMX_BIN (build it with build-in-container.sh)"
 [[ -f "$MODEL_HOST_PATH" ]] || die "missing $MODEL_HOST_PATH (download/reassembly not finished?)"
@@ -89,8 +110,17 @@ fi
 
 # Stop Strata only when it is running, and always bring it back on exit.
 STRATA_WAS_RUNNING=0
+LLMX_CONTAINER="llmx-gfx906-$$"
+CHILD_PID=""
 cleanup() {
   local rc=$?
+  trap - EXIT INT TERM
+  if [[ -n "$CHILD_PID" ]]; then
+    # Kill the container itself; killing only the docker client can leave it running.
+    docker kill "$LLMX_CONTAINER" >/dev/null 2>&1 || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
   if (( STRATA_WAS_RUNNING )); then
     echo "run-llmx: restarting $STRATA_CONTAINER" >&2
     STRATA_WAS_RUNNING=0
@@ -121,12 +151,19 @@ if docker ps --format '{{.Names}}' | grep -qx "$STRATA_CONTAINER"; then
 fi
 
 run_llmx() {
-  docker run --rm \
+  # -p publishes serve's port on the host; harmless for the batch commands.
+  docker run --rm --name "$LLMX_CONTAINER" \
     --device /dev/kfd --device /dev/dri \
+    -p "${PORT}:${PORT}" \
     -e "HIP_VISIBLE_DEVICES=${GPU_HIP_IDS}" \
     -v "${MODEL_HOST_DIR}:/models:ro" \
     -v "${LLMX_BIN}:/llmx/llmx:ro" \
-    "$LLMX_IMAGE" /llmx/llmx "$@"
+    "$LLMX_IMAGE" /llmx/llmx "$@" &
+  CHILD_PID=$!
+  local rc=0
+  wait "$CHILD_PID" || rc=$?
+  CHILD_PID=""
+  return "$rc"
 }
 
 cmd="${1:-}"; shift || true
@@ -135,11 +172,11 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die 'usage: run-llmx.sh generate "<prompt>" [extra flags...]'
     prompt="$1"; shift
     run_llmx generate "$MODEL_IN_CONTAINER" "$prompt" \
-      "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-8192}" "$@"
+      "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-$KV_DEFAULT}" "$@"
     ;;
   bench)
     run_llmx bench --model "$MODEL_IN_CONTAINER" \
-      "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-8192}" "$@"
+      "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-$KV_DEFAULT}" "$@"
     ;;
   serve)
     kv=()
