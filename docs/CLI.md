@@ -102,6 +102,7 @@ Each row gives the long spelling with its value, the short one, the default, wha
 | `--file PATH` | `-f` | none | `generate`: UTF-8 prompt file, immediately after the model; `pull`: Choose a file when several match the quant; `logits`, `perplexity`, `route-profile`: UTF-8 input file, immediately after the model; `bench`: Prompt text: its first --depth tokens are the history, then the next --prompt-tokens tokens, or the rest, are the prompt | `generate`, `pull`, `logits`, `perplexity`, `route-profile`, `bench` |
 | `--chat` | `-ch` | off | `generate`: Send the prompt as one user message through the model's chat template; `logits`: Read the text as one user message through the model's chat template | `generate`, `logits` |
 | `--mmproj PATH` | `-mm` | none | `generate`, `logits`: Vision encoder file of the model's images, with --chat and --image; `serve`: Vision encoder file of the model's images | `generate`, `serve`, `logits` |
+| `--mmproj-device D` | `-mmd` | auto | Where the vision encoder runs: auto (the text model's embedding device) or cpu (a CPU backend beside the text model, leaving the devices' memory for the text model) | `generate`, `serve`, `logits` |
 | `--image PATH` | `-im` | none | Images, comma-separated, placed before the text of the one user message | `generate`, `logits` |
 | `--image-max-tokens N` | `-imt` | the encoder's | Most tokens of a resized image, 4k = 4096 | `generate`, `serve`, `logits` |
 
@@ -419,6 +420,7 @@ The prompt is raw text unless `--chat` is given, which sends it as one user mess
 `F` is the vision encoder file beside the model (an `mmproj` GGUF), and each image is a PNG or JPEG file.
 Each image is decoded, resized as the encoder's processor resizes it, encoded on the device of the model's embedding and placed among the prompt's positions as the model's own processor places it (docs/VISION.md, section 4).
 `--image-max-tokens N` bounds the tokens a resized image takes; how each encoder reads it, and what is refused, is in [VISION](VISION.md) (13. Images on the command line).
+`--mmproj-device cpu` runs the vision encoder on a CPU backend of its own at F32 instead of on the embedding device; the encoder is then not charged to the devices' memory fit, and its weights and buffers live in host memory.
 Stop matching retains the matching token in output, including any suffix within that token, as before.
 
 Generate and chat show model-loading percentages and processing/generating phases on stderr when it is a terminal, or when `--verbose` is set.
@@ -463,7 +465,7 @@ How each source drafts, which lists are refused, how a drafter file pairs with t
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--max-tokens`, `--stop`, `--ignore-eos`, `--verbose`, `--temp`, `--top-k`, `--top-p`, `--penalty`, `--presence-penalty`, `--frequency-penalty`, `--min-p`, `--seed`, `--drafter`, `--draft-max`.
 Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--threads-batch`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
-Other flags: `--file`, `--chat`, `--mmproj`, `--image`, `--image-max-tokens`.
+Other flags: `--file`, `--chat`, `--mmproj`, `--mmproj-device`, `--image`, `--image-max-tokens`.
 
 ## `llmx chat`
 
@@ -518,7 +520,7 @@ Print the top-N next-token logits for `text`, one `id value` pair per line after
 The list is most likely first, a tie going to the lower id.
 `--top` defaults to 10.
 `--file <path>` (`-f`) in place of the text reads it from a UTF-8 file, as `perplexity` does, for a text longer than a command line holds.
-`--chat` reads the text as `generate --chat` reads its prompt, one user message through the model's chat template, and `--mmproj`, `--image` and `--image-max-tokens` read images into it as `generate` does, `--per-token` included, and `--chat-template-file` replaces the model's template (Chat template file, below).
+`--chat` reads the text as `generate --chat` reads its prompt, one user message through the model's chat template, and `--mmproj`, `--mmproj-device`, `--image` and `--image-max-tokens` read images into it as `generate` does, `--per-token` included, and `--chat-template-file` replaces the model's template (Chat template file, below).
 
 `--then-ids F` appends the token ids in `F`, separated by commas or whitespace, after the text's tokens, so a generated reply is read as the tokens it was.
 `--last N` prints each of the last `N` positions instead, one line of its position followed by its top-N `id value` pairs, from the batched passes a prompt takes; `tools/long_context_check.py` reads a device's reply this way.
@@ -536,7 +538,7 @@ Close rankings can change; matching the top token alone does not establish numer
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--verbose`.
 Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
-Other flags: `--file`, `--chat`, `--mmproj`, `--image`, `--image-max-tokens`, `--top`, `--then-ids`, `--last`, `--per-token`.
+Other flags: `--file`, `--chat`, `--mmproj`, `--mmproj-device`, `--image`, `--image-max-tokens`, `--top`, `--then-ids`, `--last`, `--per-token`.
 
 ## `llmx perplexity`
 
@@ -775,7 +777,7 @@ The routes, their fields, `/v1/health` and its fields are in [API](API.md).
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--drafter`, `--draft-max`.
 Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
-Other flags: `--mmproj`, `--image-max-tokens`, `--host`, `--port`, `--api-key-file`, `--no-auth`, `--ctx-size`, `--timing`, `--max-seqs`, `--max-queue`, `--passes`, `--host-cache-bytes`, `--disk-cache-bytes`, `--disk-cache-dir`, `--disk-cache-floor`, `--disk-cache-keep`, `--disk-cache-max-age`, `--disk-cache-adopt`, `--context-overflow`, `--state-checkpoints`.
+Other flags: `--mmproj`, `--mmproj-device`, `--image-max-tokens`, `--host`, `--port`, `--api-key-file`, `--no-auth`, `--ctx-size`, `--timing`, `--max-seqs`, `--max-queue`, `--passes`, `--host-cache-bytes`, `--disk-cache-bytes`, `--disk-cache-dir`, `--disk-cache-floor`, `--disk-cache-keep`, `--disk-cache-max-age`, `--disk-cache-adopt`, `--context-overflow`, `--state-checkpoints`.
 
 For a local test, start the server on its default loopback address.
 

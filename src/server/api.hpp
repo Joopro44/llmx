@@ -92,6 +92,7 @@ struct Config {
     size_t ctx_size = 0;          // the tokens a request may hold that serve's --ctx-size asks, 0 for the model's context (Scheduler::request_limit)
     // The vision encoder `--mmproj` opened, and its file's digest, which an image's digest begins with (docs/VISION.md, sections 5 and 6); none takes no images.
     infer::Vision* vision = nullptr;
+    bool vision_cpu = false;   // the encoder runs on a CPU backend of its own (--mmproj-device cpu), not on the embedding device
     std::array<uint8_t, 32> vision_identity{};
     // The file of keys a request needs one of, or every client admitted under --no-auth; the CLI builds the Auth from them (docs/SERVER.md, Authentication).
     std::string api_key_file;
@@ -2102,10 +2103,11 @@ inline Prepared prepare(const Config& cfg, const std::string& model_path, const 
     c.proposer = drafts.proposer.get();
     c.drafter_sources = drafts.sources;
     c.draft_max = drafts.draft_max;
-    // The vision encoder on the model's embedding device, which the chat routes encode a request's images with.
+    // The vision encoder on the model's embedding device, or on a CPU backend with --mmproj-device cpu, which the chat routes encode a request's images with.
     if (!mmproj.empty()) {
         startup.begin("vision");
-        p.vision = infer::open_vision(mmproj, model, loaded.file, *loaded.tok, loaded.dtype.effective, image_max_tokens);
+        p.vision = infer::open_vision(mmproj, model, loaded.file, *loaded.tok, loaded.dtype.effective, image_max_tokens,
+                                      c.vision_cpu ? infer::VisionDevice::cpu : infer::VisionDevice::embedding);
         c.vision = p.vision.get();
         c.vision_identity = vision_identity(mmproj, c.disk);
     }

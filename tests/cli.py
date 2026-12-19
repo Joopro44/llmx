@@ -307,6 +307,8 @@ def check_usage_errors():
         for args, reason in ((["--image", "a.png", "--chat"], "--image needs the vision encoder --mmproj names"),
                              (["--mmproj", "m.gguf", "--chat"], "--mmproj encodes the images --image gives"),
                              (["--image-max-tokens", "4k", "--chat"], "--image-max-tokens sizes the images --image gives"),
+                             (["--mmproj-device", "cpu", "--chat"], "--mmproj-device sets the device the encoder --mmproj names runs on"),
+                             (["--mmproj", "m.gguf", "--image", "a.png", "--chat", "--mmproj-device", "rocm:0"], "--mmproj-device: expected auto or cpu, got 'rocm:0'"),
                              (["--mmproj", "m.gguf", "--image", "a.png"], "--image places its images in the one user message --chat sends"),
                              (["--mmproj", "m.gguf", "--image", "a.png,", "--chat"], "--image: an empty entry in 'a.png,'"),
                              (["--mmproj", "m.gguf", "--image", "a.png", "--image", "b.png", "--chat"], "--image is given twice"),
@@ -361,7 +363,7 @@ def check_option_inventory(options):
     add("generate chat", "max-tokens stop ignore-eos temp top-k top-p penalty presence-penalty frequency-penalty min-p seed")
     add("chat", "system")
     add("generate logits", "chat image")
-    add("generate logits serve", "mmproj image-max-tokens")
+    add("generate logits serve", "mmproj mmproj-device image-max-tokens")
     add("generate chat logits serve", "chat-template-file")
     add("generate logits perplexity route-profile pull bench", "file")
     add("generate chat logits perplexity route-profile bench", "verbose")
@@ -410,9 +412,9 @@ def check_help():
     # bench's --size and --iters are the synthetic bench's, which runs in full on a short line giving the other of the two once; --profile times one Vulkan device, and --moe-stream-from and --expert-cache take the experts on the CPU.
     synthetic = ["bench", "--p", "1", "--n", "1"]
     # The image flags are taken together and with --chat, but serve's, which take an encoder alone and size its images with it; --draft-max is taken with a drafter.
-    serve_company = {"--mmproj": [], "--image-max-tokens": ["--mmproj", "missing.gguf"]}
+    serve_company = {"--mmproj": [], "--mmproj-device": ["--mmproj", "missing.gguf"], "--image-max-tokens": ["--mmproj", "missing.gguf"]}
     company = {"--profile": ["--device", "vulkan:0"], "--moe-stream-from": ["--cpu-moe"], "--expert-cache": ["--cpu-moe"], "--expert-host": ["--cpu-moe", "--expert-cache", "1gb"], "--image": ["--chat", "--mmproj", "missing.gguf"],
-               "--mmproj": ["--chat", "--image", "missing.png"], "--image-max-tokens": ["--chat", "--mmproj", "missing.gguf", "--image", "missing.png"],
+               "--mmproj": ["--chat", "--image", "missing.png"], "--mmproj-device": ["--chat", "--mmproj", "missing.gguf", "--image", "missing.png"], "--image-max-tokens": ["--chat", "--mmproj", "missing.gguf", "--image", "missing.png"],
                "--yarn-original-ctx": ["--yarn", "4"], "--draft-max": ["--drafter", "embedded"]}
     # The disk cache's other flags set the tier --disk-cache-bytes sizes, which they are refused without.
     serve_company.update({flag: ["--disk-cache-bytes", "4gb"] for flag in ("--disk-cache-dir", "--disk-cache-floor", "--disk-cache-keep", "--disk-cache-max-age", "--disk-cache-adopt")})

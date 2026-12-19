@@ -50,7 +50,7 @@ inline const ArchEntry kArchitectures[] = {
     {"minimax-m3", minimax_m3::open, backend::Dtype::bf16},
     {"inkling2_loop", inkling2::open, backend::Dtype::bf16, inkling2::normalize_drafter, nullptr, true},
     {"sensenova_loop", sensenova_loop::open, backend::Dtype::bf16},
-    {"nemochonk", nemochonk::open, backend::Dtype::bf16},
+    {"nemochonk", nemochonk::open, backend::Dtype::bf16, nemochonk::normalize_drafter},
 };
 
 // The entry a file's general.architecture names; a file without the key is read as qwen3, since the tests' fixtures write none.

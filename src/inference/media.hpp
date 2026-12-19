@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,12 +24,16 @@
 
 namespace infer {
 
-// A vision encoder's file opened on the backend of a text model's embedding, its weights held while the encoder reads them, and the preprocessing its images take.
+// Where the vision encoder runs: on the text model's embedding device (the default), or on a CPU backend of its own beside a text model on devices.
+enum class VisionDevice : uint8_t { embedding, cpu };
+
+// A vision encoder's file opened on a backend, its weights held while the encoder reads them, and the preprocessing its images take.
 struct Vision {
     gguf::GGUFModel file;
     std::vector<float> text_rows;   // the text-embedding rows its weights view (add_text_rows)
     VisionWeights weights;
     std::unique_ptr<VisionEncoder> encoder;
+    backend::BackendPtr owned_backend;   // the CPU backend when VisionDevice::cpu made one; empty on the embedding device
     image::Params params;
     uint32_t pad = 0;   // the text model's id of the token its template marks an image with
 };
@@ -46,7 +51,9 @@ inline void add_text_rows(VisionWeights& w, const gguf::GGUFModel* text, std::ve
         if (!tokens || tokens->vtype != gguf::V_ARRAY || e == text->tensors.size()) throw std::runtime_error("inference: the text model has no " + want.tensor + " or vocabulary to read the image markers from");
         const auto& t = text->tensors[e];
         const quant::QuantType* qt = quant::Registry::instance().get(t.type);
-        if (t.ne.size() != 2 || t.ne[0] != W || !qt) throw std::runtime_error("inference: the text model's " + want.tensor + " is not " + std::to_string(W) + " floats a row");
+        // Some converters keep trailing singleton axes on matrices (e.g. Unsloth's [width, vocab, 1, 1]).
+        const bool trailing_ones = std::all_of(t.ne.begin() + std::min<size_t>(2, t.ne.size()), t.ne.end(), [](uint64_t d) { return d == 1; });
+        if (t.ne.size() < 2 || t.ne[0] != W || !trailing_ones || !qt) throw std::runtime_error("inference: the text model's " + want.tensor + " is not " + std::to_string(W) + " floats a row");
         const size_t bytes = quant::row_bytes(t.type, W);
         std::vector<uint8_t> raw(bytes);
         for (size_t k = 0; k < want.texts.size(); ++k) {
@@ -85,11 +92,20 @@ inline std::unique_ptr<Vision> open_encoder(const std::string& path, backend::Ba
     return v;
 }
 
-// The encoder of `path` beside `model` (open_encoder on its embedding's backend), whose rows must be the embedding's width and whose pad token the tokenizer must hold.
+// The encoder of `path` beside `model` (open_encoder on its embedding's backend, or on a CPU backend of its own with VisionDevice::cpu at F32), whose rows must be the embedding's width and whose pad token the tokenizer must hold.
 inline std::unique_ptr<Vision> open_vision(const std::string& path, Model& model, const gguf::GGUFModel& text, const bpe::Tokenizer& tok, backend::Dtype dtype,
-                                           std::optional<uint64_t> max_tokens = {}) {
+                                           std::optional<uint64_t> max_tokens = {}, VisionDevice device = VisionDevice::embedding) {
     if (!model.takes_images()) throw std::runtime_error("inference: the model takes no image rows");
-    auto v = open_encoder(path, model.embedding_backend(), dtype, max_tokens, &text);
+    backend::BackendPtr owned;
+    backend::Backend* encoder_backend = &model.embedding_backend();
+    backend::Dtype encoder_dtype = dtype;
+    if (device == VisionDevice::cpu) {
+        owned = backend::make_cpu_backend();
+        encoder_backend = owned.get();
+        encoder_dtype = backend::Dtype::f32;
+    }
+    auto v = open_encoder(path, *encoder_backend, encoder_dtype, max_tokens, &text);
+    v->owned_backend = std::move(owned);
     if (v->encoder->plan().out_width != model.embedding_width())
         throw std::runtime_error("inference: the vision encoder's rows are " + std::to_string(v->encoder->plan().out_width) + " wide and the model's embedding " +
                                  std::to_string(model.embedding_width()));

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -525,6 +526,67 @@ private:
     size_t steps_;
     rope::Policy rope_;
 };
+
+// Released MTP-only exports, such as Unsloth's mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf, repeat the target's embedding and head under the
+// global names and add the block at index `layers`. The drafter reads the target's globals, so rename the private copies into the block's nextn
+// namespace; the pairing owner then sees a blocks-only MTP file and joins its block to the target (docs/src/inference-pair.md).
+inline void normalize_drafter(const gguf::GGUFModel& target, gguf::GGUFModel& side) {
+    const gguf::MetaValue* arch = target.find("general.architecture");
+    if (!arch || arch->vtype != gguf::V_STRING || std::string(arch->s) != "nemochonk") return;
+    const std::string p = "nemochonk.";
+    const int blocks = metadata::integer(target, p + "block_count");
+    const int target_nextn = metadata::count(target, p + "nextn_predict_layers", 0);
+    const int layers = blocks - target_nextn;
+    const auto* count = side.find(p + "nextn_predict_layers");
+    if (!count || !metadata::count(side, p + "nextn_predict_layers", 0)) return;
+    const std::string pre = "blk." + std::to_string(layers) + ".";
+    bool has_block = false, global_embedding = false, global_output = false, normalized_embedding = false, normalized_output = false;
+    for (const auto& tensor : side.tensors) {
+        if (const auto block = gguf::block_of(tensor.name)) {
+            if (*block < size_t(layers)) return; // a complete draft model, not an MTP-only sidecar
+            has_block = true;
+        }
+        global_embedding = global_embedding || tensor.name == "token_embd.weight";
+        global_output = global_output || tensor.name == "output.weight";
+        normalized_embedding = normalized_embedding || tensor.name == pre + "nextn.token_embd.weight";
+        normalized_output = normalized_output || tensor.name == pre + "nextn.output.weight";
+    }
+    if (!has_block) return;
+    const auto refuse = [](const std::string& text) { return std::runtime_error("inference: NemoChonk MTP sidecar " + text); };
+    if (target_nextn) throw refuse("target already carries an MTP block");
+    if (metadata::count(side, p + "nextn_predict_layers", 0) != 1 || metadata::integer(side, p + "block_count") != blocks + 1)
+        throw refuse("block_count and nextn_predict_layers must describe one block after the target");
+    if (!((global_embedding && global_output && !normalized_embedding && !normalized_output) ||
+          (normalized_embedding && normalized_output && !global_embedding && !global_output)))
+        throw refuse("requires both private token_embd.weight and output.weight");
+    const std::set<std::string> roles{
+        "attn_norm.weight", "ffn_norm.weight", "ffn_pre_exp_norm.weight",
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+        "indexer.q_norm.weight", "indexer.q_norm.bias", "indexer.attn_q_b.weight", "indexer.attn_k.weight",
+        "indexer.k_norm.weight", "indexer.k_norm.bias", "indexer.proj.weight",
+        "ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_latent_down.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+        "ffn_routed_norm.weight", "ffn_latent_up.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+        "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.eh_proj.weight", "nextn.shared_head_norm.weight",
+        "nextn.token_embd.weight", "nextn.output.weight"};
+    uint64_t vocab = 0;
+    for (const auto& tensor : target.tensors)
+        if (tensor.name == "token_embd.weight" && tensor.ne.size() >= 2) vocab = tensor.ne[1];
+    const uint64_t width = uint64_t(metadata::integer(target, p + "embedding_length"));
+    for (const auto& tensor : side.tensors) {
+        if (tensor.name == "token_embd.weight" || tensor.name == "output.weight" ||
+            tensor.name == pre + "nextn.token_embd.weight" || tensor.name == pre + "nextn.output.weight") {
+            if (tensor.ne.size() < 2 || tensor.ne[0] != width || tensor.ne[1] != vocab || !vocab ||
+                std::any_of(tensor.ne.begin() + 2, tensor.ne.end(), [](uint64_t n) { return n != 1; }))
+                throw refuse("invalid private global shape " + tensor.name);
+        } else if (tensor.name.compare(0, pre.size(), pre) || !roles.count(tensor.name.substr(pre.size()))) {
+            throw refuse("unsupported tensor " + tensor.name);
+        }
+    }
+    for (auto& tensor : side.tensors) {
+        if (tensor.name == "token_embd.weight") tensor.name = pre + "nextn.token_embd.weight";
+        else if (tensor.name == "output.weight") tensor.name = pre + "nextn.output.weight";
+    }
+}
 
 inline std::shared_ptr<const Architecture> open(const gguf::GGUFModel& m, const std::string&, const rope::Request& request) {
     const Config c = read_config(m);

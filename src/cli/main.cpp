@@ -158,6 +158,7 @@ constexpr OptionSpelling kOptionSpellings[] = {
     {"--chat", "-ch"},
     {"--chat-template-file", "-ctf"},
     {"--mmproj", "-mm"},
+    {"--mmproj-device", "-mmd"},
     {"--image", "-im"},
     {"--image-max-tokens", "-imt"},
     {"--max-tokens", "-n", {}, FlagScope::non_bench},
@@ -740,6 +741,7 @@ struct Open {
     std::vector<backend::BackendPtr> shared;   // the model's backends, which a draft model opened beside it shares and is shown as
     infer::LoadReport watch;   // the caller's own view of each load step
     std::string mmproj;        // a vision encoder opened once the model is placed
+    bool mmproj_cpu = false;   // the encoder runs on a CPU backend of its own, not charged to the embedding device
     std::optional<uint64_t> image_max_tokens;
 };
 
@@ -771,8 +773,8 @@ std::unique_ptr<infer::LoadedModel> open_model(const std::string& path, const Ex
     request.expert_host = exec.expert_host;
     request.lookup_storage = exec.lookup_storage;
     request.ubatch = exec.ubatch;
-    // The vision encoder opened once the model is placed, charged beside its embedding before the KV takes the room.
-    if (!open.mmproj.empty()) request.encoder = infer::vision_memory(open.mmproj, backends, open.image_max_tokens);
+    // The vision encoder opened once the model is placed, charged beside its embedding before the KV takes the room; a CPU encoder takes no device room.
+    if (!open.mmproj.empty() && !open.mmproj_cpu) request.encoder = infer::vision_memory(open.mmproj, backends, open.image_max_tokens);
     infer::ModelOptions options = model_options(exec);
     if (!exec.chat_template_file.empty()) {
         options.chat_template = read_text_file(exec.chat_template_file, "--chat-template-file");
@@ -871,6 +873,7 @@ std::vector<uint32_t> chat_ids(const chat::ChatFormat& format, const bpe::Tokeni
 // --mmproj, --image and --image-max-tokens, which generate and logits take with --chat: the vision encoder's file and the images the one user message holds before its text (docs/VISION.md, section 6).
 struct Images {
     std::string mmproj;
+    std::string mmproj_device = "auto";   // auto: the model's embedding device; cpu: a CPU backend beside the text model
     std::vector<std::string> files;
     std::optional<uint64_t> max_tokens;
     // Every image's bytes, read before the model is opened.
@@ -881,6 +884,7 @@ struct Images {
     }
     // The flags given together and with --chat, or none of them.
     void check(bool as_chat) const {
+        if (mmproj_device != "auto" && mmproj.empty()) throw UsageError("--mmproj-device sets the device the encoder --mmproj names runs on");
         if (files.empty() && mmproj.empty() && !max_tokens) return;
         if (files.empty()) throw UsageError(mmproj.empty() ? "--image-max-tokens sizes the images --image gives" : "--mmproj encodes the images --image gives");
         if (mmproj.empty()) throw UsageError("--image needs the vision encoder --mmproj names");
@@ -909,15 +913,21 @@ std::vector<std::string> with_stop(std::vector<std::string> stops, std::string t
 
 bool images_flag(int argc, char** argv, int& i, const std::string& a, std::string_view f, Images& images) {
     if (f == "--mmproj") images.mmproj = nonempty_value(argc, argv, i, a, "a path");
+    else if (f == "--mmproj-device") {
+        const std::string v = flag_value(argc, argv, i, a);
+        if (v != "auto" && v != "cpu") throw UsageError(a + ": expected auto or cpu, got '" + v + "'");
+        images.mmproj_device = v;
+    }
     else if (f == "--image") images.files = image_files(nonempty_value(argc, argv, i, a, "a path"));
     else if (f == "--image-max-tokens") images.max_tokens = count_arg<uint64_t>(argc, argv, i, a, 1);
     else return false;
     return true;
 }
 
-// The prompt `--chat` makes of `text` with `images`: the rendered message's ids with each image's pad run, and the runs its rows are read from, the encoder opened on the model's embedding device at the model's dtype.
+// The prompt `--chat` makes of `text` with `images`: the rendered message's ids with each image's pad run, and the runs its rows are read from, the encoder opened on the model's embedding device at the model's dtype, or on a CPU backend at F32 with --mmproj-device cpu.
 infer::ImagePrompt image_turn(const infer::LoadedModel& loaded, const Images& images, const std::vector<std::string>& bytes, const std::string& text) {
-    const auto vision = infer::open_vision(images.mmproj, *loaded.model, loaded.file, *loaded.tok, loaded.dtype.effective, images.max_tokens);
+    const auto vision = infer::open_vision(images.mmproj, *loaded.model, loaded.file, *loaded.tok, loaded.dtype.effective, images.max_tokens,
+                                           images.mmproj_device == "cpu" ? infer::VisionDevice::cpu : infer::VisionDevice::embedding);
     return infer::image_prompt(*vision, chat_ids(loaded.chat, *loaded.tok, text, bytes.size()), bytes);
 }
 
@@ -1086,6 +1096,7 @@ int cmd_generate(const std::string& model_path, const std::string& prompt, bool 
     open.threads = exec.threads;
     open.show_plan = exec.verbose;
     if (!image_bytes.empty()) open.mmproj = images.mmproj;
+    open.mmproj_cpu = images.mmproj_device == "cpu";
     open.image_max_tokens = images.max_tokens;
     infer::LoadShape shape = drafts.shape();
     shape.history = history;
@@ -1156,6 +1167,7 @@ LogitsRun open_logits(const std::string& model_path, const std::string& text, bo
     open.threads = exec.threads;
     open.show_plan = exec.verbose;
     if (!image_bytes.empty()) open.mmproj = images.mmproj;
+    open.mmproj_cpu = images.mmproj_device == "cpu";
     open.image_max_tokens = images.max_tokens;
     infer::LoadShape shape;
     shape.history = history;
@@ -2019,6 +2031,7 @@ void serve_loaded(const std::string& model_path, const server::Config& cfg, cons
     open.timed = cfg.timing;
     open.watch = [&](const infer::LoadStep& step) { startup.step(step); };
     open.mmproj = images.mmproj;
+    open.mmproj_cpu = images.mmproj_device == "cpu";
     open.image_max_tokens = images.max_tokens;
     infer::LoadShape shape = server::load_shape(cfg.max_seqs, cfg.passes, listed, drafts.mark_rows());
     shape.checkpoints = cfg.state_checkpoints;
@@ -2279,6 +2292,8 @@ bool print_usage(const std::string& command, std::ostream& out) {
     };
     const auto image_options = [&]() {
         page << "  --mmproj PATH           Vision encoder file of the model's images, with --chat and --image\n"
+             << "  --mmproj-device D       Where the vision encoder runs: auto (the model's embedding device, default)\n"
+             << "                          or cpu (a CPU backend beside the text model)\n"
              << "  --image PATH            Images, comma-separated, placed before the text of the one user message\n"
              << "  --image-max-tokens N    Most tokens of a resized image, 4k = 4096 (default: the encoder's)\n";
     };
@@ -2444,6 +2459,7 @@ bool print_usage(const std::string& command, std::ostream& out) {
             << infer::spec::kMaxDrafts << " (default: " << infer::spec::Drafts{}.draft_max << "); needs --drafter\n"
             << "\nImages (on the chat routes, as image_url parts holding data: URLs of PNG or JPEG):\n"
             << "  --mmproj PATH           Vision encoder file of the model's images\n"
+            << "  --mmproj-device D       Where the vision encoder runs: auto (the model's embedding device, default) or cpu\n"
             << "  --image-max-tokens N    Most tokens of a resized image, 4k = 4096 (default: the encoder's)\n"
             << "\nChat template:\n"
             << "  --chat-template-file PATH  Chat template file that replaces the model's own on the chat routes\n";
@@ -2818,6 +2834,11 @@ int main(int argc, char** argv) {
                 }
                 else if (f == "--ctx-size") cfg.ctx_size = (size_t)count_arg(argc, argv, i, a, 1);
                 else if (f == "--mmproj") images.mmproj = nonempty_value(argc, argv, i, a, "a path");
+                else if (f == "--mmproj-device") {
+                    const std::string v = flag_value(argc, argv, i, a);
+                    if (v != "auto" && v != "cpu") throw UsageError(a + ": expected auto or cpu, got '" + v + "'");
+                    images.mmproj_device = v;
+                }
                 else if (f == "--image-max-tokens") images.max_tokens = count_arg<uint64_t>(argc, argv, i, a, 1);
                 else if (f == "--chat-template-file") exec.chat_template_file = nonempty_value(argc, argv, i, a, "a path");
                 else if (drafts_flag(argc, argv, i, a, f, drafts)) {}
@@ -2831,6 +2852,8 @@ int main(int argc, char** argv) {
             for (const char* flag : {"--disk-cache-dir", "--disk-cache-floor", "--disk-cache-keep", "--disk-cache-max-age", "--disk-cache-adopt"})
                 if (!cfg.disk.bytes && !given.spelling(flag).empty()) throw UsageError(std::string(flag) + " sets the disk cache --disk-cache-bytes sizes, and it is 0; give --disk-cache-bytes");
             if (images.max_tokens && images.mmproj.empty()) throw UsageError("--image-max-tokens sizes the images the encoder --mmproj names reads");
+            if (images.mmproj_device != "auto" && images.mmproj.empty()) throw UsageError("--mmproj-device sets the device the encoder --mmproj names runs on");
+            cfg.vision_cpu = images.mmproj_device == "cpu";
             check_drafts(given, drafts);
             return cmd_serve(argv[2], cfg, exec, drafts, images);
         }
