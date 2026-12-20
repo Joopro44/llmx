@@ -51,7 +51,13 @@ contrib/gfx906-qwen38-iq4-xs/build-in-container.sh \
 ```
 
 This builds `LLMX_HAS_BACKEND_ROCM=ON` with `LLMX_ROCM_ARCHS=gfx906`,
-`BUILD_TESTING=OFF`, using `/opt/rocm/lib/llvm/bin/clang++`.
+`BUILD_TESTING=OFF`, using `/opt/rocm/lib/llvm/bin/clang++`. To build the
+self-contained Docker runtime image `llmx-gfx906:local` that the launcher runs
+(ROCm 10.2 runtime plus the binary, no host bind-mount of the binary), use:
+
+```sh
+contrib/gfx906-image/build-image.sh
+```
 
 ## Run
 
@@ -67,8 +73,9 @@ The model is expected at:
 
 `run-llmx.sh` checks the shard sizes, stops the `strata-gfx906` container while
 llmx runs (it holds both 32 GB cards), waits for their VRAM to be released,
-runs llmx in the ROCm container with `HIP_VISIBLE_DEVICES=1,3`, publishes the
-serve port, and restarts Strata on exit.
+runs the `llmx-gfx906:local` Docker image with `HIP_VISIBLE_DEVICES=1,3` and
+the model directory mounted read-only, publishes the serve port, and restarts
+Strata on exit.
 
 ```sh
 # Layer split, long context (default)

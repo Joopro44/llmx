@@ -15,8 +15,7 @@
 # Environment overrides:
 #   MODEL_HOST_DIR   host directory holding the four GGUF shards
 #   MODEL_FILE       first shard name inside MODEL_HOST_DIR
-#   LLMX_BIN         host path to the gfx906 llmx binary
-#   LLMX_IMAGE       runtime image (ROCm 10.1 gfx906)
+#   LLMX_IMAGE       runtime image with the fork binary (default llmx-gfx906:local)
 #   STRATA_CONTAINER container to stop while llmx runs
 #   PROFILE          layer (default) or tp2 (short-context speed profile)
 #   LAYER_SHARES     layers per card (default 25,23: card 0 gets the embedding,
@@ -38,8 +37,7 @@ MODEL_FILE="${MODEL_FILE:-Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf}"
 MODEL_IN_CONTAINER="/models/${MODEL_REL_DIR}/${MODEL_FILE}"
 MODEL_HOST_PATH="${MODEL_HOST_DIR}/${MODEL_REL_DIR}/${MODEL_FILE}"
 
-LLMX_BIN="${LLMX_BIN:-/home/ai/llmx/build-gfx906/llmx}"
-LLMX_IMAGE="${LLMX_IMAGE:-audio906/rocm-gfx906:10.1-build}"
+LLMX_IMAGE="${LLMX_IMAGE:-llmx-gfx906:local}"
 STRATA_CONTAINER="${STRATA_CONTAINER:-strata-gfx906}"
 GPU_HIP_IDS="${GPU_HIP_IDS:-1,3}"
 
@@ -76,7 +74,7 @@ else
   CTX_SIZE="${CTX_SIZE:-30720}"
 fi
 
-[[ -f "$LLMX_BIN" ]] || die "missing $LLMX_BIN (build it with build-in-container.sh)"
+docker image inspect "$LLMX_IMAGE" >/dev/null 2>&1 || die "missing image $LLMX_IMAGE (build it with contrib/gfx906-image/build-image.sh)"
 [[ -f "$MODEL_HOST_PATH" ]] || die "missing $MODEL_HOST_PATH (download/reassembly not finished?)"
 check_shard() {
   local suffix="$1" want="$2"
@@ -157,8 +155,7 @@ run_llmx() {
     -p "${PORT}:${PORT}" \
     -e "HIP_VISIBLE_DEVICES=${GPU_HIP_IDS}" \
     -v "${MODEL_HOST_DIR}:/models:ro" \
-    -v "${LLMX_BIN}:/llmx/llmx:ro" \
-    "$LLMX_IMAGE" /llmx/llmx "$@" &
+    "$LLMX_IMAGE" "$@" &
   CHILD_PID=$!
   local rc=0
   wait "$CHILD_PID" || rc=$?

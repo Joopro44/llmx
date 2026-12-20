@@ -19,8 +19,7 @@
 #   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_FILE       mmproj name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_DEVICE     auto or cpu (default cpu)
-#   LLMX_BIN          host path to the gfx906 llmx binary
-#   LLMX_IMAGE        runtime image (ROCm 10.1 gfx906)
+#   LLMX_IMAGE        runtime image with the fork binary (default llmx-gfx906:local)
 #   STRATA_CONTAINER  container to stop while llmx runs
 #   LAYER_SHARES      layers per card (default 20,20)
 #   DTYPE             default int8
@@ -41,8 +40,7 @@ MTP_FILE="${MTP_FILE:-}"
 MMPROJ_FILE="${MMPROJ_FILE:-}"
 MMPROJ_DEVICE="${MMPROJ_DEVICE:-cpu}"
 
-LLMX_BIN="${LLMX_BIN:-/home/ai/llmx/build-gfx906/llmx}"
-LLMX_IMAGE="${LLMX_IMAGE:-audio906/rocm-gfx906:10.1-build}"
+LLMX_IMAGE="${LLMX_IMAGE:-llmx-gfx906:local}"
 STRATA_CONTAINER="${STRATA_CONTAINER:-strata-gfx906}"
 GPU_HIP_IDS="${GPU_HIP_IDS:-1,3}"
 
@@ -61,7 +59,7 @@ IMAGE_MAX_TOKENS="${IMAGE_MAX_TOKENS:-}"
 
 die() { echo "run-llmx: $*" >&2; exit 1; }
 
-[[ -f "$LLMX_BIN" ]] || die "missing $LLMX_BIN (build it with contrib/gfx906-qwen38-iq4-xs/build-in-container.sh)"
+docker image inspect "$LLMX_IMAGE" >/dev/null 2>&1 || die "missing image $LLMX_IMAGE (build it with contrib/gfx906-image/build-image.sh)"
 [[ -d "$MODEL_HOST_DIR" ]] || die "missing model directory $MODEL_HOST_DIR"
 
 check_size() {
@@ -178,8 +176,7 @@ run_llmx() {
     -p "${PORT}:${PORT}" \
     -e "HIP_VISIBLE_DEVICES=${GPU_HIP_IDS}" \
     -v "${MODEL_HOST_DIR}:/models:ro" \
-    -v "${LLMX_BIN}:/llmx/llmx:ro" \
-    "$LLMX_IMAGE" /llmx/llmx "$@" &
+    "$LLMX_IMAGE" "$@" &
   CHILD_PID=$!
   local rc=0
   wait "$CHILD_PID" || rc=$?

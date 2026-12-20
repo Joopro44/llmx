@@ -48,19 +48,21 @@ are implemented in the GPU core.
 ## Build
 
 ```sh
-contrib/gfx906-qwen38-iq4-xs/build-in-container.sh \
-  /home/ai/llmx/src /home/ai/llmx/build-gfx906 audio906/rocm-gfx906:10.1-build
+contrib/gfx906-image/build-image.sh
 ```
 
-The build is CPU-only; it needs no GPU.
+This builds the gfx906 ROCm binary in the build container and then builds the
+self-contained runtime image `llmx-gfx906:local` from upstream's
+`docker/release/Dockerfile` `rocm10` target (ROCm 10.2 runtime plus the fork
+binary, entrypoint `llmx`). The build is CPU-only; it needs no GPU.
 
 ## Run
 
 `run-llmx.sh` checks the shard sizes, auto-detects the MTP sidecar and
 `mmproj-BF16.gguf`/`mmproj-F16.gguf`, stops `strata-gfx906` while llmx runs,
-waits for the two 32 GB cards to free their VRAM, runs llmx in the ROCm
-container with `HIP_VISIBLE_DEVICES=1,3`, publishes port 8090, and restarts
-Strata on exit.
+waits for the two 32 GB cards to free their VRAM, runs the
+`llmx-gfx906:local` Docker image with `HIP_VISIBLE_DEVICES=1,3` and the model
+directory mounted read-only, publishes port 8090, and restarts Strata on exit.
 
 ```sh
 # Text only, layer split 20/20
