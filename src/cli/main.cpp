@@ -87,6 +87,7 @@ struct ExecOptions {
     std::string cache_type_k;     // each cache side's type as its flag gives it; empty keeps the model's default (ModelOptions)
     std::string cache_type_v;
     int kv_tokens = 0;            // the KV pool's total token budget, --kv-tokens; 0 is the model context, or for serve what the devices hold
+    bool kv_host = false;         // --kv-host: keep the active KV cache in host memory the device streams in place
     int cpu_moe = 0;              // routed layers whose experts run on the CPU beside a device: the first N, -1 all
     int moe_stream_from = 0;      // prompt length from which those experts are copied to the device for a pass; 0 never
     uint64_t expert_cache = 0;    // the most device bytes for slots of those experts, which every step reads them through; 0 none
@@ -142,6 +143,7 @@ constexpr OptionSpelling kOptionSpellings[] = {
     {"--threads-batch", "-tb"},
     {"--ubatch", "-ub"},
     {"--kv-tokens", "-kv"},
+    {"--kv-host", "-kh"},
     {"--cache-type-k", "-ctk"},
     {"--cache-type-v", "-ctv"},
     {"--n-cpu-moe", "-ncm"},
@@ -446,6 +448,7 @@ infer::ModelOptions model_options(const ExecOptions& exec) {
     if (!exec.cache_type_k.empty()) o.kv_k = backend::kv_type_of(exec.cache_type_k), o.kv_k_given = true;
     if (!exec.cache_type_v.empty()) o.kv_v = backend::kv_type_of(exec.cache_type_v), o.kv_v_given = true;
     o.kv_tokens = exec.kv_tokens > 0 ? (size_t)exec.kv_tokens : 0;
+    o.kv_host = exec.kv_host;
     o.routes = exec.routes;
     return o;
 }
@@ -653,6 +656,7 @@ bool exec_flag(int argc, char** argv, int& i, const std::string& a, std::string_
     else if (batch_threads && f == "--threads-batch") exec.threads_batch = int_arg(argc, argv, i, a, 0);
     else if (f == "--ubatch") exec.ubatch = count_arg(argc, argv, i, a, 1);
     else if (f == "--kv-tokens") exec.kv_tokens = count_arg(argc, argv, i, a, 1);
+    else if (f == "--kv-host") exec.kv_host = true;
     else if (f == "--cache-type-k") exec.cache_type_k = cache_type_arg(argc, argv, i, a);
     else if (f == "--cache-type-v") exec.cache_type_v = cache_type_arg(argc, argv, i, a);
     else if (f == "--load-mode") exec.load_mode = load_mode_arg(argc, argv, i, a);
@@ -2322,6 +2326,9 @@ bool print_usage(const std::string& command, std::ostream& out) {
             << "  --kv-tokens N           Tokens of conversation memory (KV cache), in whole blocks, backed at load.\n"
             << "                          A server's requests share them (default: the model context; for serve,\n"
             << "                          what the devices' free memory holds)\n"
+            << "  --kv-host               Keep the active KV cache's K, V and auxiliary blocks in pinned host\n"
+            << "                          memory, which the device streams in place; it is charged to host\n"
+            << "                          memory instead of device memory (default: off)\n"
             << "  --cache-type-k T        Key cache: " << cache_types(caches.kv_k) << "\n"
             << "  --cache-type-v T        Value cache: " << cache_types(caches.kv_v) << "\n"
             << "  --n-cpu-moe N           Keep the experts of the first N mixture-of-experts layers on the CPU (default: " << defaults.cpu_moe << ")\n"

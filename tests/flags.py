@@ -82,6 +82,7 @@ ROWS = [
     ("threads-batch-alias", "generate", G + ["--threads", "2", "-tb", "1"], equal("threads-batch-1"), "base", True),
     ("ubatch-2", "generate", G + ["--ubatch", "2"], works(r"^prefill: \d+ slices"), "base", False),
     ("kv-tokens-short", "generate", G + ["--kv-tokens", "16"], refuses("16 KV tokens"), "base", False),
+    ("kv-host", "generate", G + ["--kv-host"], equal("base"), "base", False),
     ("yarn-4", "generate", G + ["--yarn", "4"], by(norope=refuses("--yarn"), other=works(r"^rope:")), "base", False),
     ("yarn-original", "generate", G + ["--yarn", "4", "--yarn-original-ctx", "32"], by(norope=refuses("--yarn-original-ctx"), other=works(r"^rope:")), "yarn-4", False),
     ("yarn-original-alone", "generate", G + ["--yarn-original-ctx", "64"], refuses("--yarn-original-ctx"), "base", False),

@@ -2484,5 +2484,32 @@ int main(int argc, char** argv) {
         fake.held = false;
         fake.deferred = false;
     }
+    // Host-backed KV (--kv-host): K, V and auxiliary blocks are pinned host memory (Memory::host_visible), and growth copies them in host memory without device allocations.
+    {
+        auto core_p = make_core();
+        Backend& b = *core_p;
+        const size_t bt = b.kv_layout().block_tokens, heads = 1, dim = 8;
+        BufferPtr k = b.alloc(bt * heads * dim * sizeof(float), Memory::device), v = b.alloc(bt * heads * dim * sizeof(float), Memory::device);
+        BufferPtr aux = b.alloc(bt * 2 * sizeof(float), Memory::device);
+        const long host_before = fake.host, mallocs_before = fake.mallocs;
+        auto kv = b.kv_alloc(1, heads, dim, 4 * bt, KVType::f16, KVType::f16, {2}, {}, {}, true);
+        auto& storage = dynamic_cast<BlockKVStorage&>(*kv);
+        require(storage.host_backed(), "a host-backed GPU KV storage did not report host memory");
+        require(fake.host == host_before && fake.mallocs == mallocs_before, "a fresh host-backed GPU KV storage allocated before a write");
+        const int32_t id = 0;
+        const KVView view{kv.get(), &id, 1, 0, 1};
+        b.kv_write(0, &view, 1, {k.get(), 0}, {v.get(), 0}, {aux.get(), 0});
+        require(fake.host == host_before + 3 && fake.mallocs == mallocs_before, "host-backed GPU KV did not allocate K, V and auxiliary blocks in pinned host memory");
+        const int32_t next = 2;
+        const KVView grown{kv.get(), &next, 1, 0, 1};
+        b.kv_write(0, &grown, 1, {k.get(), 0}, {v.get(), 0}, {aux.get(), 0});
+        require(fake.host == host_before + 6 && fake.mallocs == mallocs_before, "host-backed GPU KV growth did not allocate host memory only");
+        require(storage.backed(2) && !storage.backed(3) && storage.allocated_bytes() == 3 * storage.total_block_bytes(), "host-backed GPU KV growth did not back three blocks");
+        BufferPtr q = b.alloc((size_t)2 * dim * sizeof(float), Memory::device), out = b.alloc((size_t)2 * dim * sizeof(float), Memory::device);
+        b.attention({q.get(), 0}, 0, &grown, 1, {out.get(), 0}, 2, heads, dim);
+        b.wait(b.submit());
+        kv.reset();
+        b.sync();
+    }
     return failures ? 1 : 0;
 }

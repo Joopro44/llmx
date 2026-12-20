@@ -294,6 +294,52 @@ void growth_steps_and_peak() {
     require(large->allocated_bytes() == 0, "a large budget in range was backed on allocation");
 }
 
+// A CPU backend that records the memory class of each allocation it makes.
+struct RecordingMemoryCpu : backend::CpuBackend {
+    std::vector<backend::Memory> allocations;
+    backend::BufferPtr alloc(size_t bytes, backend::Memory where) override {
+        allocations.push_back(where);
+        return backend::CpuBackend::alloc(bytes, where);
+    }
+};
+
+// Host-backed KV storage asks the backend for host memory for K, V and auxiliary blocks and for their growth, and the default storage keeps asking for device memory.
+void host_backed_storage() {
+    RecordingMemoryCpu cpu;
+    cpu.set_threads(1);
+    const size_t bt = cpu.kv_layout().block_tokens, heads = 1, width = 8;
+    auto host = cpu.kv_alloc(2, heads, width, 4 * bt, backend::KVType::f32, backend::KVType::f32, {2, 2}, {{2, 4}, {2, 4}}, {}, true);
+    require(host->host_backed() && cpu.allocations.empty(), "a fresh host-backed KV storage claimed host memory or allocated before a write");
+    host->ensure(0);
+    require(cpu.allocations.size() == 6, "a host-backed storage allocated other than K, V and auxiliary buffers per layer");
+    for (backend::Memory where : cpu.allocations)
+        require(where == backend::Memory::host, "a host-backed KV buffer was not allocated in host memory");
+    // Writing two blocks grows the storage and copies the history in host memory.
+    std::vector<float> k(heads * width, 1.0f), v(heads * width, 2.0f), aux(2, 3.0f);
+    const auto kb = cpu.adopt(k.data(), k.size() * sizeof(float));
+    const auto vb = cpu.adopt(v.data(), v.size() * sizeof(float));
+    const auto ab = cpu.adopt(aux.data(), aux.size() * sizeof(float));
+    const int32_t ids[2] = {0, 2};
+    for (int32_t id : ids) {
+        const backend::KVView view{host.get(), &id, 1, 0, 1};
+        for (size_t layer = 0; layer < 2; ++layer)
+            cpu.kv_write(layer, &view, 1, {kb.get(), 0}, {vb.get(), 0}, {ab.get(), 0});
+    }
+    require(host->backed(2) && !host->backed(3) && host->allocated_bytes() == 3 * host->total_block_bytes(), "a host-backed storage did not grow to three blocks");
+    require(cpu.allocations.size() == 12, "a host-backed growth allocated other than three buffers per layer");
+    for (backend::Memory where : cpu.allocations)
+        require(where == backend::Memory::host, "a host-backed growth allocated a device buffer");
+
+    RecordingMemoryCpu plain_cpu;
+    plain_cpu.set_threads(1);
+    auto plain = plain_cpu.kv_alloc(1, heads, width, 4 * bt, backend::KVType::f32, backend::KVType::f32);
+    require(!plain->host_backed() && plain_cpu.allocations.empty(), "a default storage claimed host memory or allocated before a write");
+    plain->ensure(0);
+    require(plain_cpu.allocations.size() == 2, "a default storage did not allocate K and V");
+    for (backend::Memory where : plain_cpu.allocations)
+        require(where == backend::Memory::device, "a default KV buffer was not allocated in device memory");
+}
+
 // A backend whose allocation fails on request and whose syncs are counted.
 struct FailingAlloc : backend::CpuBackend {
     int allocs = 0, fail_at = 0, syncs = 0;
@@ -1337,6 +1383,7 @@ int main() {
     try {
         pool_and_sequence();
         storage_growth_and_reset();
+        host_backed_storage();
         growth_steps_and_peak();
         growth_hooks();
         attention_over_blocks();

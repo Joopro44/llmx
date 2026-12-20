@@ -288,9 +288,10 @@ inline bool host_room(std::optional<size_t> free, size_t bytes, size_t reserve) 
 } // namespace detail
 
 // Whether some KV or state storage sits on a device other than the CPU, so a copy to host memory frees memory a copy on the host would not.
+// Host-backed KV blocks live in host memory already, so only a recurrent state on a device makes a host copy free device memory.
 inline bool Model::caches_on_devices() const {
     for (const auto& d : devices_)
-        if ((d->storage || d->states) && !d->b->is_cpu()) return true;
+        if (!d->b->is_cpu() && ((d->storage && !options_.kv_host) || d->states)) return true;
     return false;
 }
 

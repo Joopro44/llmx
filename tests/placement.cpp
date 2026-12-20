@@ -2511,6 +2511,74 @@ void kv_fitted() {
     checked += 3;
 }
 
+// Host-backed KV (--kv-host): the footprint charges KV blocks and their buffers to host memory instead of device memory, explicit and automatic budgets fit beside a small device, and a host short of the room is refused by name.
+void host_kv_fitted() {
+    const auto weights = fixture();
+    const infer::ModelWeights views = infer::gguf_weights(weights);
+    const infer::ModelPlan plan = infer::plan_model(views);
+    infer::ModelOptions plain_options, host_options;
+    plain_options.kv_tokens = 256;
+    host_options.kv_tokens = 256;
+    host_options.kv_host = true;
+    const infer::Footprint plain = infer::footprint(views, plan, plain_options);
+    const infer::Footprint host = infer::footprint(views, plan, host_options);
+    require(host.kv_host && host.host_cache.size() == plan.layers.size() && host.host_cache_buffers.size() == plan.layers.size(),
+            "a host-backed footprint did not keep per-layer host KV bytes");
+    for (size_t l = 0; l < plan.layers.size(); ++l) {
+        require(host.cache.at(l) == 0 && host.cache_buffers.at(l).empty(), "host-backed KV stayed charged to a device");
+        require(host.host_cache.at(l) == plain.cache.at(l) && host.host_cache_buffers.at(l) == plain.cache_buffers.at(l),
+                "host-backed KV did not move the layer's bytes and buffers to host memory");
+    }
+    // The fixture's KV at a million tokens takes 32 MiB, more than the 8 MiB device room, while its weights fit that room.
+    const size_t room = size_t(8) << 20, requested = size_t(1) << 20, host_room = size_t(1) << 34;
+    host_options.kv_tokens = requested;
+    require(place_sized(room, requested, weights)->kv_tokens_total() < requested,
+            "the device fixture holds the whole explicit budget, so it proves nothing");
+    const auto place = [&](infer::ModelOptions options, infer::PlacementRequest request, std::optional<size_t> host_bytes) {
+        auto device = std::make_shared<SizedDevice>();
+        device->room = room;
+        device->copying = true;
+        device->set_threads(1);
+        request.names = {"device"};
+        return infer::place_model(infer::gguf_weights(weights), {device}, request, options, {}, {}, false, host_bytes);
+    };
+    const infer::PlacementRequest request;
+    const infer::PlacedModel hosted = place(host_options, request, host_room);
+    require(hosted.model->kv_host() && hosted.model->kv_tokens_total() == requested && hosted.model->kv_allocated_bytes() > room,
+            ("an explicit host-backed budget was cut on device memory: " + std::to_string(hosted.model->kv_tokens_total()) + " tokens").c_str());
+    // The host-backed model computes the same logits as a device-backed model with room for the whole budget.
+    {
+        auto roomy = std::make_shared<SizedDevice>();
+        roomy->room = host_room;
+        roomy->copying = true;
+        roomy->set_threads(1);
+        infer::PlacementRequest r;
+        r.names = {"device"};
+        infer::ModelOptions o;
+        o.kv_tokens = requested;
+        const infer::PlacedModel control = infer::place_model(infer::gguf_weights(weights), {roomy}, r, o, {}, {}, false, host_room);
+        const std::vector<uint32_t> prompt{3, 1, 4, 1, 5};
+        require(hosted.model->prefill(prompt) == control.model->prefill(prompt), "a host-backed model differs from a device-backed one");
+    }
+    // A server's automatic budget keeps the model's context with host-backed KV rather than reading device memory, and says why.
+    {
+        infer::PlacementRequest served = request;
+        served.kv_auto = true;
+        infer::ModelOptions o;
+        o.kv_host = true;
+        const infer::PlacedModel auto_placed = place(o, served, host_room);
+        require(auto_placed.model->kv_tokens_total() == plan.context_length && auto_placed.kv_kept_context.find("host memory") != std::string::npos,
+                ("a host-backed automatic budget did not keep the context: " + std::to_string(auto_placed.model->kv_tokens_total()) + " tokens, " + auto_placed.kv_kept_context).c_str());
+    }
+    // A host without room for the KV cache refuses by name.
+    std::string refusal;
+    try { place(host_options, request, size_t(1) << 20); }
+    catch (const std::runtime_error& e) { refusal = e.what(); }
+    require(refusal.find("--kv-host") != std::string::npos && refusal.find("host") != std::string::npos,
+            ("a host short of room for a host-backed KV cache was not refused by name: " + refusal).c_str());
+    checked += 4;
+}
+
 // A device that prefers a prompt chunk above the default (Backend::prompt_rows).
 struct ChunkDevice : SizedDevice {
     size_t prompt_rows(size_t, size_t) const override { return 2048; }
@@ -5283,7 +5351,7 @@ int main() {
     try {
         // A fit short of its devices' free memory waits five seconds for it to settle (model/place.hpp, settle), so the cases that make such fits run on threads of their own beside the rest.
         std::vector<std::future<void>> waiting;
-        for (void (*settling)() : {kv_fitted, preferred_chunk_fitted, group_chunk_fitted, widest_chunk_fitted, cached_chunk_fitted, kv_refused, kv_auto_fitted, kv_auto_leaves_hot_experts, kv_auto_overstated, kv_auto_allocation_limit, encoder_charged, fit_cut_first_pass, fit_cut_server_passes, experts_beside_split, replies_arena_fitted, lookup_storage_planned, lookup_storage_auto_host, lookup_storage_auto_driver_kept, lookup_keeps_pace, product_copies_fitted, repack_never_shrinks_pass_or_cache, repacked_matrices_priced, layer_split_fits, rounded_buffers_fit})
+        for (void (*settling)() : {kv_fitted, host_kv_fitted, preferred_chunk_fitted, group_chunk_fitted, widest_chunk_fitted, cached_chunk_fitted, kv_refused, kv_auto_fitted, kv_auto_leaves_hot_experts, kv_auto_overstated, kv_auto_allocation_limit, encoder_charged, fit_cut_first_pass, fit_cut_server_passes, experts_beside_split, replies_arena_fitted, lookup_storage_planned, lookup_storage_auto_host, lookup_storage_auto_driver_kept, lookup_keeps_pace, product_copies_fitted, repack_never_shrinks_pass_or_cache, repacked_matrices_priced, layer_split_fits, rounded_buffers_fit})
             waiting.push_back(std::async(std::launch::async, settling));
         tensor_widths();
         expert_schedule();

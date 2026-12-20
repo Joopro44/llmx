@@ -352,10 +352,11 @@ public:
                                                   backend::KVType v_type,
                                                   const std::vector<size_t>& auxiliary_widths = {},
                                                   const std::vector<backend::AuxiliaryPool>& auxiliary_pools = {},
-                                                  const std::vector<backend::KVShape>& layer_shapes = {}) override {
+                                                  const std::vector<backend::KVShape>& layer_shapes = {},
+                                                  bool host = false) override {
         auxiliary_allocations.push_back(auxiliary_widths);
         return backend::CpuBackend::kv_alloc(layers, n_head_kv, head_dim, max_tokens,
-                                             k_type, v_type, auxiliary_widths, auxiliary_pools, layer_shapes);
+                                             k_type, v_type, auxiliary_widths, auxiliary_pools, layer_shapes, host);
     }
     std::vector<std::vector<size_t>> auxiliary_allocations;
 };

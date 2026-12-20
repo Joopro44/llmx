@@ -63,6 +63,14 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
             for (size_t l = 0; l < fp.cache_buffers.size(); ++l)
                 for (size_t b = 0; b < fp.cache_buffers[l].size() && b < o.cache_buffers[l].size(); ++b)
                     fp.cache_buffers[l][b] = std::max(fp.cache_buffers[l][b], o.cache_buffers[l][b]);
+            for (size_t l = 0; l < fp.host_cache.size() && l < o.host_cache.size(); ++l) fp.host_cache[l] = std::max(fp.host_cache[l], o.host_cache[l]);
+            for (size_t l = 0; l < fp.host_cache_buffers.size() && l < o.host_cache_buffers.size(); ++l)
+                for (size_t b = 0; b < fp.host_cache_buffers[l].size() && b < o.host_cache_buffers[l].size(); ++b)
+                    fp.host_cache_buffers[l][b] = std::max(fp.host_cache_buffers[l][b], o.host_cache_buffers[l][b]);
+            fp.host_drafter_cache = std::max(fp.host_drafter_cache, o.host_drafter_cache);
+            fp.host_drafter_stage_cache = std::max(fp.host_drafter_stage_cache, o.host_drafter_stage_cache);
+            fp.kv_host = fp.kv_host || o.kv_host;
+            fp.tensor_width = width;
             fp.drafter_cache = std::max(fp.drafter_cache, o.drafter_cache);
             fp.head_slice_per_row = std::max(fp.head_slice_per_row, o.head_slice_per_row);
         }
@@ -228,8 +236,13 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
         // A drafter with stages keeps its KV or state on each device that holds a stage, every one the whole layer's shape; without stages, on the head's device.
         size_t& held_cache = dl.stages.empty() ? fp.drafter_cache : fp.drafter_stage_cache;
         fp.drafter_cache = 0;
-        if (keeps_kv(dl))
-            held_cache = backend::size_mul(backend::size_mul(kv_tokens(plan, options), kv_bytes_per_position(plan.draft_kv.heads || drafts_whole(plan) ? draft_kv_shape(plan) : backend::KVShape{kept.kv_heads, kept.head_dim}, options, dl.kv_aux_floats())), plan.draft_kv_layers);
+        if (keeps_kv(dl)) {
+            const size_t bytes = backend::size_mul(backend::size_mul(kv_tokens(plan, options),
+                                                                      kv_bytes_per_position(plan.draft_kv.heads || drafts_whole(plan) ? draft_kv_shape(plan) : backend::KVShape{kept.kv_heads, kept.head_dim}, options, dl.kv_aux_floats())),
+                                                      plan.draft_kv_layers);
+            if (options.kv_host) (dl.stages.empty() ? fp.host_drafter_cache : fp.host_drafter_stage_cache) = bytes;
+            else held_cache = bytes;
+        }
         if (keeps_slot(dl))
             held_cache = backend::size_add(held_cache, backend::size_mul(backend::size_mul(slots, backend::size_add(kept.state.slot_floats(), dl.state_tail)), sizeof(float)));
         if (carries_row(plan))
@@ -256,20 +269,22 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
                 rerun_max = std::max(rerun_max, recur_floats(plan, layer));
             }
     const bool reads = std::any_of(plan.layers.begin(), plan.layers.end(), [](const LayerPlan& l) { return l.entry_source >= 0; });
+    fp.kv_host = options.kv_host;
+    fp.tensor_width = width;
     for (const LayerPlan& layer : plan.layers) {
-        size_t bytes = 0;
-        std::vector<size_t> buffers;
+        size_t bytes = 0, kv_bytes = 0;
+        std::vector<size_t> buffers, kv_buffers;
         // An entries layer takes its slots and its pooled rows, and saves nothing for a mark.
         if (keeps_kv(layer)) {
             const size_t tokens = kv_tokens(plan, options), plane = backend::size_mul(tokens, backend::size_mul(kept.kv_heads, kept.head_dim));
-            bytes = backend::size_mul(tokens, kv_bytes_per_position(kept, options, layer.kv_aux_floats()));
+            kv_bytes = backend::size_mul(tokens, kv_bytes_per_position(kept, options, layer.kv_aux_floats()));
             const size_t k = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_k)), v = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_v));
-            for (size_t b : {k, v, bytes - k - v})
-                if (b) buffers.push_back(b);
+            for (size_t b : {k, v, kv_bytes - k - v})
+                if (b) kv_buffers.push_back(b);
         }
         if (reads) {
             fp.reads.push_back(layer.entry_source);
-            fp.pooled.push_back(layer.cache == Cache::entries ? bytes : 0);
+            fp.pooled.push_back(layer.cache == Cache::entries ? kv_bytes : 0);
         }
         if (keeps_slot(layer)) {
             const size_t slots = backend::size_add(backend::size_add(options.state_slots, options.checkpoint_slots), options.mark_slots);
@@ -284,8 +299,16 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
             bytes = backend::size_add(bytes, marks);
             buffers.push_back(marks);
         }
-        fp.cache.push_back(bytes);
-        fp.cache_buffers.push_back(std::move(buffers));
+        if (options.kv_host) {
+            fp.host_cache.push_back(kv_bytes);
+            fp.host_cache_buffers.push_back(std::move(kv_buffers));
+            fp.cache.push_back(bytes);
+            fp.cache_buffers.push_back(std::move(buffers));
+        } else {
+            buffers.insert(buffers.begin(), kv_buffers.begin(), kv_buffers.end());
+            fp.cache.push_back(backend::size_add(kv_bytes, bytes));
+            fp.cache_buffers.push_back(std::move(buffers));
+        }
         if (layer.token_history) {
             const size_t slots = backend::size_add(backend::size_add(options.state_slots, options.checkpoint_slots), options.mark_slots);
             const size_t ids = backend::size_add(backend::size_mul(slots, layer.token_history), backend::size_mul(options.mark_slots, options.mark_rows));
@@ -967,6 +990,7 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
     const std::vector<int>& steps = default_rows < chunk_rows ? narrower : none;
     const std::optional<size_t> logits = request.logit_rows ? std::optional<size_t>(request.logit_rows) : std::nullopt;
     std::string why;
+    bool host_short = false;
     size_t kept = options.checkpoint_slots;
     // A cache of no slot is refused here by name rather than as a fit that does not hold (reserve_slot).
     if (request.expert_cache && request.cpu_moe) expert_slots(weights, plan, request);
@@ -975,6 +999,7 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
         ModelOptions o = options;
         o.kv_tokens = tokens;
         o.checkpoint_slots = kept;
+        host_short = false;
         const auto holds = [&](const ModelWeights& source) {
             try {
                 Footprint fp = fit_footprint(source, *fitting, o, request);
@@ -992,6 +1017,7 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
                 return true;
             } catch (const std::runtime_error& e) {
                 why = e.what();
+                host_short = o.kv_host && why.find("--kv-host") != std::string::npos;
                 return false;
             }
         };
@@ -999,8 +1025,10 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
     };
     size_t want = kv_tokens(plan, options);
     // The options' budget where it fits, else the most whole blocks that fit, by bisection, since each more block only adds to what the devices hold; 0 when none does.
+    // A host-backed KV cache that the host cannot hold is refused by name rather than cut: the host's free memory is the budget its fit reads.
     const auto most = [&] {
         if (fits(want)) return want;
+        if (host_short) throw std::runtime_error("placement: --kv-host: the host memory cannot hold the KV cache of " + std::to_string(want) + " tokens (" + why + ")");
         size_t lo = 0, hi = want / block;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo + 1) / 2;
@@ -1022,8 +1050,11 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
     // The automatic budget reads the devices' free memory, and keeps the model's context where one's is the host's (Backend::memory_is_host), which the host tier shares.
     const bool host_memory = std::any_of(backends.begin(), backends.end(), [](const backend::BackendPtr& b) { return b->memory_is_host(); });
     const bool unknown = std::any_of(budgets.begin(), budgets.end(), [](const DeviceBudget& b) { return !b.bytes; });
-    const bool fills = request.kv_auto && !host_memory && !unknown;
-    if (request.kv_auto && !fills && kept_context) *kept_context = host_memory ? "a device's free memory is the host's, which the host tier shares" : "a device reports no free memory";
+    const bool fills = request.kv_auto && !host_memory && !unknown && !options.kv_host;
+    if (request.kv_auto && !fills && kept_context)
+        *kept_context = options.kv_host ? "the KV cache is in host memory, which the host tier shares"
+                       : host_memory ? "a device's free memory is the host's, which the host tier shares"
+                                     : "a device reports no free memory";
     // An automatic budget's least tokens beside experts in host memory, a third more where checkpoints then take up to a quarter.
     const auto least_pool = [&] {
         size_t least = std::max(kPoolTokens, backend::size_mul(std::max<size_t>(1, request.decode_rows), std::min(plan.context_length, kPoolRequestTokens)));
@@ -1078,6 +1109,11 @@ inline ModelOptions fitted_kv(const ModelWeights& weights, const ModelPlan& plan
             const Footprint fp = footprint(weights, *fitting, o, request.width);
             size_t bytes = backend::size_add(fp.drafter_cache, backend::size_mul(fp.drafter_stages.size(), fp.drafter_stage_cache));
             for (size_t c : fp.cache) bytes = backend::size_add(bytes, c);
+            if (fp.kv_host) {
+                for (size_t c : fp.host_cache) bytes = backend::size_add(bytes, c);
+                bytes = backend::size_add(bytes, fp.host_drafter_cache);
+                bytes = backend::size_add(bytes, backend::size_mul(fp.drafter_stages.size(), fp.host_drafter_stage_cache));
+            }
             return bytes;
         };
         std::optional<size_t> free = size_t(0);
@@ -1453,7 +1489,7 @@ inline PlannedModel plan_placement(const ModelWeights& weights, std::vector<back
     bool tables_first = false;
     const auto fit_for = [&](const ModelOptions& base) {
         deferred = defers, preferred = unfitted_chunk;
-        tables_first = request.kv_auto && !candidates.empty() && request.lookup_storage != LookupStorage::file;
+        tables_first = request.kv_auto && !options.kv_host && !candidates.empty() && request.lookup_storage != LookupStorage::file;
         if (tables_first) {
             PlacementRequest floor_request = request;
             floor_request.kv_auto = false;

@@ -52,6 +52,13 @@ struct Footprint {
     bool tied = false;                         // the head reads the embedding table, adopted once where both sit on one device
     std::vector<size_t> cache;                 // each layer's cache: a KV layer's for every position the budget allows, a state layer's for every slot; none for every layer when empty
     std::vector<std::vector<size_t>> cache_buffers;   // the buffers of each layer's cache a device allocates on its own (K, V and auxiliary planes, the state), which it rounds (DeviceBudget::allocated)
+    // With ModelOptions::kv_host, each layer's KV blocks (K, V and auxiliary planes) live in host memory instead: their bytes and buffers are here, charged to the host rather than to a device.
+    std::vector<size_t> host_cache;
+    std::vector<std::vector<size_t>> host_cache_buffers;
+    size_t host_drafter_cache = 0;             // the drafter's KV bytes on the head's device (per member), host-backed with kv_host
+    size_t host_drafter_stage_cache = 0;       // its staged KV bytes on each device holding a stage (per member), host-backed with kv_host
+    bool kv_host = false;
+    size_t tensor_width = 1;                   // the tensor group width the footprint was priced for (per member)
     // Each layer's entry source (LayerPlan::entry_source) or -1, and its pooled rows, which a device running a reader of it and not it keeps again as a replica; empty where no layer reads another's.
     std::vector<int> reads;
     std::vector<size_t> pooled;
@@ -193,7 +200,8 @@ struct LayerSplit {
     std::vector<Stage> stages;
     int embed_device = 0, output_device = 0;
     std::vector<int> draft_device;   // each drafter stage's device
-    size_t host = 0;   // what the host holds besides mapped weights: logits rows, position tables, the handoff between devices and the used backends' own host memory
+    size_t host = 0;   // what the host holds besides mapped weights: KV cache with kv_host, logits rows, position tables, the handoff between devices and the used backends' own host memory
+    bool host_cache = false;   // whether `host` includes host-backed KV cache bytes
 
     // The most on-card expert layers one stage runs (or all layers when every routed layer runs on the host), which sets a pipeline's pace.
     int busiest() const {
@@ -232,7 +240,7 @@ struct LayerSplit {
                               st.other / gib, free);
             s += line;
         }
-        std::snprintf(line, sizeof line, "host: logits, tables and staging %.2f GiB\n", host / gib);
+        std::snprintf(line, sizeof line, host_cache ? "host: KV cache, logits, tables and staging %.2f GiB\n" : "host: logits, tables and staging %.2f GiB\n", host / gib);
         return s + line;
     }
 };
@@ -393,6 +401,16 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
             h.need += devices[d].host_side;
             if (devices[d].host && h.carrier == SIZE_MAX) h.carrier = d;
         }
+        if (fp.kv_host) {
+            size_t layers = 0;
+            for (size_t bytes : fp.host_cache) layers = backend::size_add(layers, bytes);
+            h.need = backend::size_add(h.need, backend::size_mul(layers, fp.tensor_width));
+            if (fp.host_drafter_cache) h.need = backend::size_add(h.need, backend::size_mul(fp.host_drafter_cache, fp.tensor_width));
+            if (fp.host_drafter_stage_cache) {
+                const size_t stage_devices = std::min(fp.drafter_stages.size(), used.size());
+                h.need = backend::size_add(h.need, backend::size_mul(backend::size_mul(fp.host_drafter_stage_cache, stage_devices), fp.tensor_width));
+            }
+        }
         return h;
     };
     const size_t first_host = (size_t)(std::find_if(devices.begin(), devices.end(), [](const DeviceBudget& d) { return d.host; }) - devices.begin());
@@ -425,7 +443,8 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
     };
     // What device d holds running layers [i, i + k), given whether it is the first and the last device that runs layers.
     auto need = [&](size_t d, size_t i, size_t k, bool first, bool last, const Host& h) {
-        return backend::size_add(backend::size_add(backend::size_add(prefix[d][i + k] - prefix[d][i], lookup_prefix[d][i + k] - lookup_prefix[d][i]), cached[d][i + k] - cached[d][i] + replicas(i, k) + (last ? fp.drafter_cache : 0)),
+        const size_t replica_bytes = fp.kv_host ? size_t(0) : replicas(i, k);
+        return backend::size_add(backend::size_add(backend::size_add(prefix[d][i + k] - prefix[d][i], lookup_prefix[d][i + k] - lookup_prefix[d][i]), cached[d][i + k] - cached[d][i] + replica_bytes + (last ? fp.drafter_cache : 0)),
                                  backend::size_add(backend::size_add(end_weights(d, first, last), last ? head_rows(d) : 0), overhead(d, h, first, last)));
     };
     auto fits = [&](size_t d, size_t bytes) { return !devices[d].bytes || bytes <= *devices[d].bytes; };
@@ -557,7 +576,9 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
                 }
         } else if (!found) {
             throw std::runtime_error("split: the model does not fit: no placement of its " + std::to_string(L) + " layers" + (S ? " and " + std::to_string(S) + " drafter stages" : std::string()) +
-                                     " fits the devices' free memory and the host's (a smaller cache budget or more devices leave more room)");
+                                     " fits the devices' free memory and the host's" +
+                                     (fp.kv_host ? " (--kv-host: the host memory cannot hold the KV cache beside the model and its activations; a smaller --kv-tokens or more host memory leaves room)"
+                                                 : " (a smaller cache budget or more devices leave more room)"));
         }
     }
 
@@ -597,7 +618,7 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
         for (const auto& [f, n] : runs) {
             const size_t a = (size_t)f, b = (size_t)(f + n);
             st.weights += prefix[d][b] - prefix[d][a];
-            st.cache += cached[d][b] - cached[d][a] + replicas(a, (size_t)n);
+            st.cache += cached[d][b] - cached[d][a] + (fp.kv_host ? size_t(0) : replicas(a, (size_t)n));
             st.other = backend::size_add(st.other, lookup_prefix[d][b] - lookup_prefix[d][a]);
         }
         return st.weights + st.cache + st.other;
@@ -632,7 +653,13 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
     out.rounds = R;
     const auto runs = round_runs(count, R);
     if (!pair(runs)) throw std::runtime_error("split: a paired drafter's correction reads target layer " + std::to_string(fp.drafter_pairs.back()) + ", which the head's device does not run (--layer-shares can move it there)");
-    const Host h = host_for(used, R);
+    Host h = host_for(used, R);
+    if (fp.kv_host) {
+        size_t replica_layers = 0;
+        for (size_t d : used)
+            for (const auto& [f, n] : runs[d]) replica_layers = backend::size_add(replica_layers, replicas((size_t)f, (size_t)n));
+        h.need = backend::size_add(h.need, backend::size_mul(replica_layers, fp.tensor_width));
+    }
     for (size_t d : used) {
         LayerSplit::Stage& st = out.stages[d];
         st.runs = runs[d];
@@ -647,12 +674,14 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
     for (size_t d = 0; d < N; ++d)
         for (int n = 0; n < drafts[d]; ++n) out.draft_device.push_back((int)d);
     if (!host_fits(h)) {
-        char msg[160];
-        std::snprintf(msg, sizeof msg, "split: the host needs %.2f GiB for logits, tables and staging and has %.2f GiB free",
-                      h.need / 1073741824.0, *host_room / 1073741824.0);
+        char msg[192];
+        std::snprintf(msg, sizeof msg, fp.kv_host ? "split: --kv-host: the host needs %.2f GiB for the KV cache, logits, tables and staging and has %.2f GiB free"
+                                                   : "split: the host needs %.2f GiB for logits, tables and staging and has %.2f GiB free",
+                      h.need / 1073741824.0, host_room ? *host_room / 1073741824.0 : 0.0);
         throw std::runtime_error(msg);
     }
     out.host = h.need;
+    out.host_cache = fp.kv_host;
     return out;
 }
 

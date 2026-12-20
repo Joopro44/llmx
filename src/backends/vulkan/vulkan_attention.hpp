@@ -81,7 +81,7 @@ inline std::unique_ptr<BlockKVStorage> VulkanBackend::kv_alloc(size_t layers, si
                                                           size_t max_tokens, KVType k_type,
                                                           KVType v_type,
                                                           const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools,
-                                                          const std::vector<KVShape>& layer_shapes) {
+                                                          const std::vector<KVShape>& layer_shapes, bool host) {
     const std::vector<KVShape> shapes = BlockKVStorage::shapes("vulkan", layers, n_head_kv, head_dim, layer_shapes);
     if (shapes.empty()) throw std::runtime_error("vulkan: KV storage without layers, or heads without width");
     for (const KVShape& shape : shapes) {
@@ -90,7 +90,9 @@ inline std::unique_ptr<BlockKVStorage> VulkanBackend::kv_alloc(size_t layers, si
             throw std::runtime_error("vulkan: a head " + std::to_string(shape.dim) + " wide is not supported on this device, whose attention takes heads 128 or 256 wide or at most " +
                                      std::to_string(attention_row_width(dev_->caps.subgroup_size)));
     }
-    return std::make_unique<VulkanKVStorage>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools);
+    // Host-backed KV blocks are host-visible memory the device reads and writes in place.
+    return std::make_unique<VulkanKVStorage>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools,
+                                             host ? Memory::host_visible : Memory::device);
 }
 
 // One dispatch for every view of the batch through the view table, each view's rows scattering into its blocks.
@@ -830,8 +832,8 @@ inline KernelId sparse_attention_kernel(uint32_t hg, const VulkanKVStorage& s) {
 }
 
 VulkanKVStorage::VulkanKVStorage(VulkanBackend& owner, const std::vector<KVShape>& shapes, size_t max_tokens,
-                                 KVType kt, KVType vt, const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools)
-    : BlockKVStorage(owner, "vulkan", kVkBlockTokens, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools) {}
+                                 KVType kt, KVType vt, const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools, Memory memory)
+    : BlockKVStorage(owner, "vulkan", kVkBlockTokens, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools, memory) {}
 
 void VulkanKVStorage::retire(const BufferPtr& old) {
     static_cast<VulkanBackend&>(owner()).keep_until_retired(old);

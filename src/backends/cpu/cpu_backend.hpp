@@ -66,8 +66,8 @@ static const size_t KV_BLOCK_TOKENS = 128;
 class CpuKVStorage final : public BlockKVStorage {
 public:
     CpuKVStorage(Backend& owner, const std::vector<KVShape>& shapes, size_t max_tokens, KVType kt, KVType vt,
-                 const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools)
-        : BlockKVStorage(owner, "backend", KV_BLOCK_TOKENS, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools),
+                 const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools, Memory memory = Memory::device)
+        : BlockKVStorage(owner, "backend", KV_BLOCK_TOKENS, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools, memory),
           kp_(shapes.size(), nullptr), vp_(shapes.size(), nullptr) {}
 
     // Block `id` of a layer as bytes, and as the element type it holds; the caller checks the type and casts once per block.
@@ -981,11 +981,12 @@ public:
                                         size_t max_tokens, KVType k_type = KVType::f32,
                                         KVType v_type = KVType::f32,
                                         const std::vector<size_t>& auxiliary_widths = {}, const std::vector<AuxiliaryPool>& auxiliary_pools = {},
-                                        const std::vector<KVShape>& layer_shapes = {}) override {
+                                        const std::vector<KVShape>& layer_shapes = {}, bool host = false) override {
         const std::vector<KVShape> shapes = BlockKVStorage::shapes("backend", layers, n_head_kv, head_dim, layer_shapes);
         if (shapes.empty() || std::any_of(shapes.begin(), shapes.end(), [](const KVShape& s) { return s.heads && !s.dim; }))
             throw std::runtime_error("backend: invalid KV storage shape");
-        return std::make_unique<CpuKVStorage>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools);
+        // Host memory is host memory whatever was asked for; the flag names it as the CPU's own store.
+        return std::make_unique<CpuKVStorage>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools, host ? Memory::host : Memory::device);
     }
 
     // A row of floats into a cache side of either type; f16 rounds to nearest, eight at a time through F16C.

@@ -1305,14 +1305,15 @@ public:
     virtual KVLayout kv_layout() const = 0;
 
     // Allocates block-backed K/V up to max_tokens, each layer at n_head_kv and head_dim or at its own optional layer shape (BlockKVStorage::shapes).
-    // Optional auxiliary widths specify F32 values per token for each layer, and pools the pooled rows each layer's blocks also keep (AuxiliaryPool); a layer of no heads holds those rows alone.
+    // Optional auxiliary widths give each layer F32 values per token and its pooled rows (AuxiliaryPool), a layer of no heads holding those alone; with host K, V and auxiliary blocks are host memory the device streams in place.
     virtual std::unique_ptr<BlockKVStorage> kv_alloc(size_t layers, size_t n_head_kv,
                                                 size_t head_dim, size_t max_tokens,
                                                 KVType k_type = KVType::f32,
                                                 KVType v_type = KVType::f32,
                                                 const std::vector<size_t>& auxiliary_widths = {},
                                                 const std::vector<AuxiliaryPool>& auxiliary_pools = {},
-                                                const std::vector<KVShape>& layer_shapes = {}) = 0;
+                                                const std::vector<KVShape>& layer_shapes = {},
+                                                bool host = false) = 0;
 
     // Store token-major [rows, n_head_kv, head_dim] rows, laid out in view order: view v owns the next views[v].nq rows, which go to positions length to length + nq of its sequence, and several views carry several sequences in one call.
     virtual void kv_write(size_t layer, const KVView* views, size_t n_views,

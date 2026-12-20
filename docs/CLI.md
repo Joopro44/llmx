@@ -80,6 +80,7 @@ Each row gives the long spelling with its value, the short one, the default, wha
 | `--threads-batch N` | `-tb` | `--threads` | CPU prefill workers. Default follows --threads | `chat`, `generate`, `perplexity`, `route-profile` |
 | `--ubatch N` | `-ub` | the widest the devices read faster, where memory allows, else 512, 2048 or the widest that fits with --expert-cache | Prompt tokens read in one pass. A longer prompt is read in slices | model commands |
 | `--kv-tokens N` | `-kv` | the model context; for serve, what the devices' free memory holds | Tokens of conversation memory (KV cache), in whole blocks, backed at load. A server's requests share them | model commands |
+| `--kv-host` | `-kh` | off | Keep the active KV cache's K, V and auxiliary blocks in pinned host memory that the device reads and writes in place, charged to host memory instead of device memory. `--kv-tokens` and the pool are fitted to host memory; a host without room refuses by name | model commands |
 | `--cache-type-k T` | `-ctk` | f16 | Key cache: f16 (default) or f32; native, the model's declared format, where one is declared, which is then the default | model commands |
 | `--cache-type-v T` | `-ctv` | f16 | Value cache: f16 (default) or f32; native, the model's declared format, where one is declared, which is then the default | model commands |
 | `--n-cpu-moe N` | `-ncm` | 0 | Keep the experts of the first N mixture-of-experts layers on the CPU | model commands |
@@ -448,7 +449,9 @@ How each source drafts, which lists are refused, how a drafter file pairs with t
 - for a ROCm or CUDA tensor group, the listed groups' PCI roots, the member order it picked with the times it compared, and each picked group's sum times by transport and form, where without `--verbose` a group prints only the transport it sums by (`rocm: tensor group of devices 0, 1 sums by peer writes or host writes`).
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--max-tokens`, `--stop`, `--ignore-eos`, `--verbose`, `--temp`, `--top-k`, `--top-p`, `--penalty`, `--presence-penalty`, `--frequency-penalty`, `--min-p`, `--seed`, `--drafter`, `--draft-max`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--threads-batch`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--threads-batch`, `--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`,
+`--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--file`, `--chat`, `--mmproj`, `--mmproj-device`, `--image`, `--image-max-tokens`.
 
 ## `llmx chat`
@@ -489,7 +492,9 @@ Each line continues the same conversation; starting a new process starts a new h
 Press Ctrl+C to exit.
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--max-tokens`, `--stop`, `--ignore-eos`, `--system`, `--verbose`, `--temp`, `--top-k`, `--top-p`, `--penalty`, `--presence-penalty`, `--frequency-penalty`, `--min-p`, `--seed`, `--drafter`, `--draft-max`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--threads-batch`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--threads-batch`, `--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`,
+`--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 
 ## `llmx logits`
 
@@ -521,7 +526,9 @@ Quantized models add weight error, so comparisons need quantization-specific bou
 Close rankings can change; matching the top token alone does not establish numerical correctness.
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--verbose`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`,
+`--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--file`, `--chat`, `--mmproj`, `--mmproj-device`, `--image`, `--image-max-tokens`, `--top`, `--then-ids`, `--last`, `--per-token`.
 
 ## `llmx perplexity`
@@ -572,7 +579,9 @@ This all-target window policy differs from scoring modes elsewhere that exclude 
 `-tb`, `--threads-batch N` sets the threads for batched passes (omitted or 0: `--threads`); it is refused with `--per-token`, which scores on `--threads`.
 
 Flags ([Option reference](#option-reference)): `--verbose`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--threads-batch`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--threads-batch`, `--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`,
+`--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--file`, `--ctx-size`, `--per-token`, `--chunks`.
 
 ## `llmx route-profile`
@@ -588,7 +597,9 @@ The file holds one line of JSON (the version, the SHA-256 of the model's router 
 A load reads it for Expert homes, below, and [MOE-OFFLOAD](MOE-OFFLOAD.md) describes the format and its checks.
 
 Flags ([Option reference](#option-reference)): `--verbose`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--threads-batch`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--threads-batch`, `--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`,
+`--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--file`, `--ctx-size`, `--out`.
 
 ## `llmx bench`
@@ -612,7 +623,9 @@ This is the command `tests/perf.py` uses as the perf-regression gate.
 Its pp metric does not measure a real model's batched prompt pass; use the matched real-model comparison below for that path.
 
 Flags ([Option reference](#option-reference)): `--verbose`, `--drafter`, `--draft-max`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`,
+`--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--file`, `--prompt-tokens`, `--decode-tokens`, `--size`, `--iters`, `--model`, `--repeats`, `--seqs`, `--depth`, `--profile`.
 
 ## `llmx bench` with a model
@@ -624,7 +637,7 @@ llmx bench --model <in.gguf> [flags...]
 | Group | Flags | Reference |
 |---|---|---|
 | Model run | `-m`/`--model`, `-p`/`--prompt-tokens`, `-n`/`--decode-tokens`, `-r`/`--repeats`, `-sq`/`--seqs`, `-dep`/`--depth` | Prompt tokens, decode tokens, repeats, concurrent sequences and optional draft depth |
-| Device execution | `--threads`, `--ubatch`, `--kv-tokens`, `--device`, `--layer-shares`, `--tensor-width`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--cache-type-k`, `--cache-type-v`, `--load-mode`, `--lookup-storage`, `--kernels`, `--numerics`, `--dtype` | Shared execution options described above |
+| Device execution | `--threads`, `--ubatch`, `--kv-tokens`, `--kv-host`, `--device`, `--layer-shares`, `--tensor-width`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--cache-type-k`, `--cache-type-v`, `--load-mode`, `--lookup-storage`, `--kernels`, `--numerics`, `--dtype` | Shared execution options described above |
 | Measurement and drafts | `--file`, `--profile`, `--drafter`, `--draft-max`, `--verbose` | Time device kernels, measure draft chain and verify work, or print each timed repetition's graph runs |
 
 `bench --model` times the path `generate` runs: a warm-up, then `-r` repeats (default 3) of the prompt of `-p` tokens through generate's prefill (`pp N`) and of a greedy reply of `-n` tokens through generate's own loop after that prompt (`tg N @ dD`, `D` the depth and the prompt), with `--ignore-eos` behaviour and no text output, every repeat from a cleared history.
@@ -751,7 +764,9 @@ Placement, passes in flight, the host and disk cache tiers, drafting, sampling t
 The routes, their fields, `/v1/health` and its fields are in [API](API.md).
 
 Flags ([Option reference](#option-reference)): `--chat-template-file`, `--drafter`, `--draft-max`.
-Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`, `--ubatch`, `--kv-tokens`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`, `--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
+Model execution and placement flags: `--device`, `--dtype`, `--yarn`, `--yarn-original-ctx`, `--layer-shares`, `--tensor-width`, `--threads`,
+`--ubatch`, `--kv-tokens`, `--kv-host`, `--cache-type-k`, `--cache-type-v`, `--n-cpu-moe`, `--cpu-moe`, `--moe-stream-from`, `--expert-cache`,
+`--expert-host`, `--expert-profile`, `--lookup-storage`, `--load-mode`, `--kernels`, `--numerics`.
 Other flags: `--mmproj`, `--mmproj-device`, `--image-max-tokens`, `--host`, `--port`, `--api-key-file`, `--no-auth`, `--ctx-size`, `--timing`, `--max-seqs`, `--max-queue`, `--passes`, `--host-cache-bytes`, `--disk-cache-bytes`, `--disk-cache-dir`, `--disk-cache-floor`, `--disk-cache-keep`, `--disk-cache-max-age`, `--disk-cache-adopt`, `--context-overflow`, `--state-checkpoints`.
 
 For a local test, start the server on its default loopback address.
@@ -992,6 +1007,17 @@ Why `f16` is the default, and what it costs, is in [KV-CACHE](KV-CACHE.md) (Cach
 `native` stores the cache in the format the model declares for it, and only a model that declares one takes it.
 DeepSeek-V4.1 declares its window rows as FP8 with a power-of-two scale per 32 values (528 bytes a row) and its stored entries as FP4 with an E4M3 scale per 16 values beside MXFP4 index keys (356 bytes a pooled row), and there `native` is the default.
 Every value read back is the bits the model's own rounding gives, so `native` and `f32` give identical outputs, and `f16` is refused on such a model; both sides take the same type there, since its layers keep no separate keys and values ([DEEPSEEK4](DEEPSEEK4.md), section 4.3).
+
+## Host-backed KV cache (`--kv-host`)
+
+`--kv-host` (default off) keeps the active KV cache's K, V and auxiliary block buffers in host memory instead of device memory.
+On Vulkan, ROCm and CUDA devices the buffers are pinned host memory that the device reads and writes in place (`Backend::Memory::host_visible`), so GPU kernels stream KV rows over PCIe on demand and the pool's context is bounded by host RAM rather than device VRAM; on the CPU the cache is normal host memory either way.
+Recurrent state, activations, weights and scratch stay on the device as before.
+
+The fit charges the KV blocks and their per-buffer allocations to host memory instead of device free memory, so `--kv-tokens N` and the automatic server pool do not consume or fail on device memory.
+`--kv-tokens N` and the model-context default are charged against the host's free memory and refused by name if the host cannot hold them; `--ctx-size N` keeps its meaning as a server request limit.
+Without `--kv-tokens`, `llmx serve` keeps the model context as the pool and says why, since host memory is shared with the host cache and the rest of the host.
+The default device-backed cache is unchanged.
 
 ## Reading the weights (`--load-mode`)
 

@@ -70,9 +70,9 @@ struct LoadingBackend : backend::CpuBackend {
     std::unique_ptr<backend::BlockKVStorage> kv_alloc(size_t layers, size_t heads, size_t dim, size_t tokens,
                                                backend::KVType k, backend::KVType v,
                                                const std::vector<size_t>& auxiliary_widths = {}, const std::vector<backend::AuxiliaryPool>& auxiliary_pools = {},
-                                               const std::vector<backend::KVShape>& layer_shapes = {}) override {
+                                               const std::vector<backend::KVShape>& layer_shapes = {}, bool host = false) override {
         if (fail_cache) throw std::runtime_error("injected cache allocation failure");
         // The cache is backed whole as the model is made, in host blocks the CPU's attention reads, which this backend's own buffers wrap.
-        return kv_owner.kv_alloc(layers, heads, dim, tokens, k, v, auxiliary_widths, auxiliary_pools, layer_shapes);
+        return kv_owner.kv_alloc(layers, heads, dim, tokens, k, v, auxiliary_widths, auxiliary_pools, layer_shapes, host);
     }
 };

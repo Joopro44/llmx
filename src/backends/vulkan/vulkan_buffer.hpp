@@ -69,7 +69,7 @@ class VulkanBackend;
 class VulkanKVStorage final : public BlockKVStorage {
 public:
     VulkanKVStorage(VulkanBackend& owner, const std::vector<KVShape>& shapes, size_t max_tokens, KVType kt,
-                    KVType vt, const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools);
+                    KVType vt, const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools, Memory memory = Memory::device);
 
 private:
     void retire(const BufferPtr& old) override;

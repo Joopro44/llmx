@@ -124,6 +124,8 @@ struct ModelOptions {
     std::vector<size_t> repack_budgets;   // per-device cap on extra repack/copy bytes beyond file rows (empty = unbounded)
     // The whole KV budget backed as the model is made rather than as passes write it, so no pass grows the cache (the budget every placement fits, fitted_kv in model/place.hpp).
     bool kv_backed = false;
+    // Keep the active KV cache's K, V and auxiliary blocks in pinned host memory the device streams in place, charged to host memory instead of device memory (--kv-host).
+    bool kv_host = false;
     // A chat template that replaces the one the model file carries, which infer::load_model alone reads (chat::replace_template); empty keeps the file's.
     std::string chat_template;
     // What the host can still give, in place of core::host_memory_available, for tests of the host pool under pressure.
@@ -987,7 +989,7 @@ public:
                     std::fill(shapes.begin() + (std::ptrdiff_t)drafter_kv_, shapes.begin() + (std::ptrdiff_t)(drafter_kv_ + plan_.draft_kv_layers), draft_kv_shape(plan_));
                 }
                 d.storage = d.b->kv_alloc((size_t)d.kv_layers, shard::kv_heads(plan_, width_), plan_.head_dim,
-                                          budget, stored_kv(options_.kv_k), stored_kv(options_.kv_v), auxiliary, pools, shapes);
+                                          budget, stored_kv(options_.kv_k), stored_kv(options_.kv_v), auxiliary, pools, shapes, options_.kv_host);
                 if (options_.kv_backed) d.storage->back_all();
                 if (d.member) {
                     d.storage_index = devices_[(size_t)(&dp - devices_.data()) - d.member]->storage_index;
@@ -1869,6 +1871,8 @@ public:
 
     // The K and V cache types the model settled from the options (settle_cache).
     std::pair<backend::KVType, backend::KVType> cache_types() const { return {options_.kv_k, options_.kv_v}; }
+    // Whether the active KV cache is backed by host memory (--kv-host).
+    bool kv_host() const { return options_.kv_host; }
     // Allocated is what the backends back, every member of a tensor group its share; used is the committed history.
     // The gap is the paging cost in memory (docs/KV-CACHE.md).
     size_t kv_allocated_bytes() const {

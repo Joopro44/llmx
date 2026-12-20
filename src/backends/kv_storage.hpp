@@ -51,6 +51,8 @@ public:
     size_t auxiliary_rows_bytes(size_t layer) const { return size_mul(size_mul(bt_, aux_widths_.at(layer)), sizeof(float)); }
     size_t total_block_bytes() const { return total_block_bytes_; }
     bool backed(size_t id) const { return id < backed_; }
+    // Whether K, V and auxiliary blocks live in host memory the device streams in place, rather than device memory.
+    bool host_backed() const { return memory_ != Memory::device; }
     const BufferPtr& k_buffer(size_t layer) const { return k_[layer]; }
     const BufferPtr& v_buffer(size_t layer) const { return v_[layer]; }
     const BufferPtr& auxiliary_buffer(size_t layer) const { return auxiliary_.at(layer); }
@@ -67,9 +69,9 @@ public:
         std::vector<BufferPtr> nk(layers()), nv(layers()), na(layers());
         try {
             for (size_t l = 0; l < layers(); ++l) {
-                if (kblock_[l]) nk[l] = owner_->alloc(size_mul(want, kblock_[l]), Memory::device);
-                if (vblock_[l]) nv[l] = owner_->alloc(size_mul(want, vblock_[l]), Memory::device);
-                if (auxblock_[l]) na[l] = owner_->alloc(size_mul(want, auxblock_[l]), Memory::device);
+                if (kblock_[l]) nk[l] = owner_->alloc(size_mul(want, kblock_[l]), memory_);
+                if (vblock_[l]) nv[l] = owner_->alloc(size_mul(want, vblock_[l]), memory_);
+                if (auxblock_[l]) na[l] = owner_->alloc(size_mul(want, auxblock_[l]), memory_);
                 if (k_[l]) owner_->copy(*nk[l], 0, *k_[l], 0, k_[l]->size());
                 if (v_[l]) owner_->copy(*nv[l], 0, *v_[l], 0, v_[l]->size());
                 if (auxiliary_[l]) owner_->copy(*na[l], 0, *auxiliary_[l], 0, auxiliary_[l]->size());
@@ -156,10 +158,11 @@ protected:
     // Nothing is backed yet: the whole budget, `max_tokens` rounded up to whole blocks of every layer's K, V and auxiliary rows, is checked here in bytes.
     // `prefix` starts every error the storage throws, the backend's own.
     BlockKVStorage(Backend& owner, const char* prefix, size_t block_tokens, const std::vector<KVShape>& shapes,
-                   size_t max_tokens, KVType kt, KVType vt, const std::vector<size_t>& auxiliary_widths = {}, const std::vector<AuxiliaryPool>& auxiliary_pools = {})
+                   size_t max_tokens, KVType kt, KVType vt, const std::vector<size_t>& auxiliary_widths = {}, const std::vector<AuxiliaryPool>& auxiliary_pools = {},
+                   Memory memory = Memory::device)
         : owner_(&owner), prefix_(prefix), bt_(block_tokens), layers_(shapes.size()), shapes_(shapes),
           max_(blocks_for(max_tokens, block_tokens)), kt_(kt), vt_(vt), kblock_(layers_), vblock_(layers_),
-          k_(layers_), v_(layers_), auxiliary_(layers_), aux_widths_(layers_), aux_pools_(layers_), auxblock_(layers_) {
+          k_(layers_), v_(layers_), auxiliary_(layers_), aux_widths_(layers_), aux_pools_(layers_), auxblock_(layers_), memory_(memory) {
         const size_t layers = layers_;
         if (!auxiliary_widths.empty() && auxiliary_widths.size() != layers)
             fail("auxiliary width count differs from its layers");
@@ -230,6 +233,7 @@ private:
     std::vector<size_t> aux_widths_;
     std::vector<AuxiliaryPool> aux_pools_;
     std::vector<size_t> auxblock_;
+    Memory memory_;
 };
 
 } // namespace backend

@@ -3206,7 +3206,7 @@ public:
                                         size_t max_tokens, KVType k_type = KVType::f32,
                                         KVType v_type = KVType::f32,
                                         const std::vector<size_t>& auxiliary_widths = {}, const std::vector<AuxiliaryPool>& auxiliary_pools = {},
-                                        const std::vector<KVShape>& layer_shapes = {}) override;
+                                        const std::vector<KVShape>& layer_shapes = {}, bool host = false) override;
     void kv_write(size_t layer, const KVView* views, size_t n_views, CSlice k,
                   CSlice v, CSlice auxiliary = {}) override;
     void attention(CSlice Q, size_t layer, const KVView* views, size_t n_views, Slice out,

@@ -726,7 +726,7 @@ template <class Api>
 class GpuKVStorage final : public BlockKVStorage {
 public:
     GpuKVStorage(GpuBackend<Api>& owner, const std::vector<KVShape>& shapes, size_t max_tokens, KVType kt, KVType vt,
-                  const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools);
+                  const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools, Memory memory = Memory::device);
 private:
     void retire(const BufferPtr& old) override;
 };
@@ -1421,7 +1421,7 @@ public:
         for (size_t done = 0; done < bytes;) {
             const size_t n = std::min(bytes - done, kStageBytes);
             void* st = stage_.take(*this, n);
-            hold_copy(st, (const uint8_t*)src.data() + off + done, n, Api::kToHost, "readback");
+            hold_copy(st, (const uint8_t*)src.device_ptr() + off + done, n, Api::kToHost, "readback");
             wait(submit());
             raise_failed();
             ExpertRing::raise(ring_, *this, Api::prefix);
@@ -1434,7 +1434,7 @@ public:
         span(dst, off, bytes);
         dst.check_write();
         forget_twins();
-        forget_sole((const float*)((const uint8_t*)dst.data() + off), (bytes + sizeof(float) - 1) / sizeof(float));
+        forget_sole((const float*)((const uint8_t*)(dst.plain() ? dst.data() : dst.device_ptr()) + off), (bytes + sizeof(float) - 1) / sizeof(float));
         // A plain buffer takes the bytes on the ring's threads, in queue order behind the copies into it already recorded.
         if (dst.plain()) {
             ring().check();
@@ -1455,7 +1455,7 @@ public:
                 const unsigned long long m = n;
                 launch(kCopy, (unsigned)std::min<size_t>(1024, (n + 16 * kThreads - 1) / (16 * kThreads)), 1, Args((uint8_t*)dst.device_ptr() + off + done, (const uint8_t*)st, m));
             } else {
-                hold_copy((uint8_t*)dst.data() + off + done, st, n, Api::kToDevice, "upload");
+                hold_copy((uint8_t*)dst.device_ptr() + off + done, st, n, Api::kToDevice, "upload");
             }
             done += n;
         }
@@ -1469,7 +1469,7 @@ public:
         if (!bytes) return;
         dst.check_write();
         // A copy forgets a kept twin only where it writes the twin's input, so a zero row written elsewhere keeps it.
-        const float* written = (const float*)((const uint8_t*)dst.data() + dst_off);
+        const float* written = (const float*)((const uint8_t*)(dst.plain() ? dst.data() : dst.device_ptr()) + dst_off);
         const size_t floats = (bytes + sizeof(float) - 1) / sizeof(float);
         if (dst.plain() || src.plain()) return copy_plain(dst, dst_off, src, src_off, bytes, written, floats);
         // HIP copies between two host memories on the host once the stream has drained, which blocks the caller, so the device copies them in the stream instead.
@@ -1478,13 +1478,13 @@ public:
         const bool both_dev = !src.host_ptr() && !dst.host_ptr() && !dst.tracks;
         const bool overlap = &dst == &src && dst_off < src_off + bytes && src_off < dst_off + bytes;
         if (both_host || (both_dev && !beside_open_ && runs_on() && !ops_.empty() && ops_.back().kind == Held::kernel && !overlap)) {
-            uint8_t* d = (uint8_t*)(both_host ? dst.device_ptr() : dst.data()) + dst_off;
-            const uint8_t* s = (const uint8_t*)(both_host ? src.device_ptr() : src.data()) + src_off;
+            uint8_t* d = (uint8_t*)dst.device_ptr() + dst_off;
+            const uint8_t* s = (const uint8_t*)src.device_ptr() + src_off;
             unsigned long long n = bytes;
             const Args args(d, s, n);
             return launch_writing({{written, floats}}, kCopy, (unsigned)std::min<size_t>(1024, (bytes + 16 * kThreads - 1) / (16 * kThreads)), 1, args);
         }
-        hold_copy((uint8_t*)dst.data() + dst_off, (const uint8_t*)src.data() + src_off, bytes, Api::kAnyCopy, src.host_ptr() ? "upload" : dst.host_ptr() ? "readback" : "copy");
+        hold_copy((uint8_t*)dst.device_ptr() + dst_off, (const uint8_t*)src.device_ptr() + src_off, bytes, Api::kAnyCopy, src.host_ptr() ? "upload" : dst.host_ptr() ? "readback" : "copy");
         forget_written(written, floats);
         wrote(dst, dst_off, bytes);
     }
@@ -1505,9 +1505,9 @@ public:
             raise_failed();
             std::memmove((uint8_t*)dst.data() + dst_off, (const uint8_t*)src.data() + src_off, bytes);
         } else if (dst.plain()) {
-            ring_copy(true, dst, dst_off, (uint8_t*)src.data() + src_off, bytes);
+            ring_copy(true, dst, dst_off, (uint8_t*)src.device_ptr() + src_off, bytes);
         } else {
-            ring_copy(false, src, src_off, (uint8_t*)dst.data() + dst_off, bytes);
+            ring_copy(false, src, src_off, (uint8_t*)dst.device_ptr() + dst_off, bytes);
             forget_written(written, floats);
         }
     }
@@ -4399,14 +4399,16 @@ public:
     KVLayout kv_layout() const override { return {kBlockTokens}; }
     std::unique_ptr<BlockKVStorage> kv_alloc(size_t layers, size_t n_head_kv, size_t head_dim, size_t max_tokens, KVType k_type, KVType v_type,
                                         const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools,
-                                        const std::vector<KVShape>& layer_shapes) override {
+                                        const std::vector<KVShape>& layer_shapes, bool host = false) override {
         const std::vector<KVShape> shapes = BlockKVStorage::shapes(Api::name, layers, n_head_kv, head_dim, layer_shapes);
         if (shapes.empty()) throw std::runtime_error(Api::prefix + "invalid KV storage shape");
         for (const KVShape& shape : shapes) {
             if (shape.heads && shape.dim == 0) throw std::runtime_error(Api::prefix + "invalid KV storage shape");
             if (shape.heads && shape.dim > kThreads) throw std::runtime_error(Api::prefix + "a KV head wider than " + std::to_string(kThreads) + " is not implemented");
         }
-        return std::make_unique<GpuKVStorage<Api>>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools);
+        // Host-backed KV blocks are pinned host memory the device streams in place (Memory::host_visible).
+        return std::make_unique<GpuKVStorage<Api>>(*this, shapes, max_tokens, k_type, v_type, auxiliary_widths, auxiliary_pools,
+                                                   host ? Memory::host_visible : Memory::device);
     }
     void kv_write(size_t layer, const KVView* views, size_t n_views, CSlice k, CSlice v, CSlice auxiliary) override {
         if (n_views && !views) throw std::runtime_error(Api::prefix + "KV write without views");
@@ -4532,7 +4534,7 @@ public:
         const int* bp = t.blocks;
         const int* sp = t.slots;
         int bt = (int)kBlockTokens, kh = t.k_half, vh = t.v_half;
-        float* aux_dst = aux_w ? (float*)as_gpu<Api>(*s.auxiliary_buffer(layer)).data() : nullptr;
+        float* aux_dst = aux_w ? (float*)as_gpu<Api>(*s.auxiliary_buffer(layer)).device_ptr() : nullptr;
         const float* aux_src = aux_w ? f32(a.auxiliary) : nullptr;
         unsigned long long aux_bf = aux_w ? s.auxiliary_block_bytes(layer) / sizeof(float) : 0ull;
         int aw = (int)aux_w;
@@ -4701,8 +4703,8 @@ public:
         span(*out.buffer, out.offset * sizeof(float), size_mul(floats, sizeof(float)));
         const float* q = f32(Q);
         float* o = f32(out);
-        const void* kc = as_gpu<Api>(*s.k_buffer(layer)).data();
-        const void* vc = as_gpu<Api>(*s.v_buffer(layer)).data();
+        const void* kc = as_gpu<Api>(*s.k_buffer(layer)).device_ptr();
+        const void* vc = as_gpu<Api>(*s.v_buffer(layer)).device_ptr();
         // The firsts, ends, tile views, under a window the starts, the rows of the per-row kernels and the table in one set, which every layer of the pass reads alike; the table last, so the others keep their places as it grows a block (runs).
         std::vector<int32_t> set(firsts.begin(), firsts.end());
         set.insert(set.end(), ends.begin(), ends.end());
@@ -4905,8 +4907,8 @@ public:
         const float* q = f32(Q);
         float* o = f32(out);
         const unsigned* idp = (const unsigned*)f32(ids);
-        const void* kc = as_gpu<Api>(*s.k_buffer(layer)).data();
-        const void* vc = as_gpu<Api>(*s.v_buffer(layer)).data();
+        const void* kc = as_gpu<Api>(*s.k_buffer(layer)).device_ptr();
+        const void* vc = as_gpu<Api>(*s.v_buffer(layer)).device_ptr();
         // Firsts, ends, tile views and optional starts before the table, so their places stay as it grows a block (runs).
         std::vector<int32_t> set(firsts.begin(), firsts.end());
         set.insert(set.end(), ends.begin(), ends.end());
@@ -6281,8 +6283,8 @@ private:
                 targets[r] = views[vi].blocks[at / kBlockTokens];
                 targets[t.rows + r] = (int32_t)(at % kBlockTokens);
             }
-        t.kc = as_gpu<Api>(*s.k_buffer(layer)).data();
-        t.vc = as_gpu<Api>(*s.v_buffer(layer)).data();
+        t.kc = as_gpu<Api>(*s.k_buffer(layer)).device_ptr();
+        t.vc = as_gpu<Api>(*s.v_buffer(layer)).device_ptr();
         t.blocks = (const int*)pass_arg(targets.data(), targets.size() * sizeof(int32_t));
         t.slots = t.blocks + t.rows;
         t.k_half = s.k_type() == KVType::f16;
@@ -6330,8 +6332,9 @@ private:
         u.at = d;
         return d;
     }
-    static float* f32(Slice s) { return (float*)as_gpu<Api>(*s.buffer).data() + s.offset; }
-    static const float* f32(CSlice s) { return (const float*)as_gpu<Api>(*s.buffer).data() + s.offset; }
+    // A kernel reaches host-visible memory at its device pointer, which HIP may map at another address from the host's.
+    static float* f32(Slice s) { return (float*)as_gpu<Api>(*s.buffer).device_ptr() + s.offset; }
+    static const float* f32(CSlice s) { return (const float*)as_gpu<Api>(*s.buffer).device_ptr() + s.offset; }
     // A weight's scales on the device, null without them (check_weight admits them).
     static const float* scales(const WeightView& w) { return w.scales.buffer ? f32(w.scales) : nullptr; }
     // Whether every weight holds the file's rows, as bytes() reads them; a fused build that reads its weights through bytes() takes a call only where they all do.
@@ -6341,7 +6344,7 @@ private:
     static const uint8_t* bytes(CSlice s) {
         const GpuBuffer<Api>& b = as_gpu<Api>(*s.buffer);
         if (!file_rows({s})) throw std::logic_error(Api::prefix + "a read of a repacked matrix by a kernel that does not know its layout (" + layout_name(b.layout) + ")");
-        return (const uint8_t*)b.data() + s.offset * sizeof(float);
+        return (const uint8_t*)b.device_ptr() + s.offset * sizeof(float);
     }
     // The weights the products and the embedding read: the types of kTypes, decoded exactly into F32 sums, in whole blocks.
     // A caller passing `experts` takes a scaled type's scales as the CPU's weight_scales admits them, one or one an expert, or a grid at row shift 0 or 7 (check_grid counts it); every other caller refuses scales.
@@ -9195,8 +9198,8 @@ private:
 
 template <class Api>
 GpuKVStorage<Api>::GpuKVStorage(GpuBackend<Api>& owner, const std::vector<KVShape>& shapes, size_t max_tokens, KVType kt, KVType vt,
-                             const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools)
-    : BlockKVStorage(owner, Api::name, kBlockTokens, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools) {}
+                             const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools, Memory memory)
+    : BlockKVStorage(owner, Api::name, kBlockTokens, shapes, max_tokens, kt, vt, auxiliary_widths, auxiliary_pools, memory) {}
 
 // Dropping the old buffer is enough: its memory waits in the graves for the copies recorded before.
 template <class Api>

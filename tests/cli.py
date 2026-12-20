@@ -357,7 +357,7 @@ def check_option_inventory(options):
             expected[command].update("--" + flag for flag in flags.split())
 
     add("generate chat serve logits perplexity route-profile bench",
-        "device dtype yarn yarn-original-ctx layer-shares tensor-width threads ubatch kv-tokens cache-type-k cache-type-v "
+        "device dtype yarn yarn-original-ctx layer-shares tensor-width threads ubatch kv-tokens kv-host cache-type-k cache-type-v "
         "n-cpu-moe cpu-moe moe-stream-from expert-cache expert-profile expert-host lookup-storage load-mode kernels numerics")
     add("generate chat perplexity route-profile", "threads-batch")
     add("generate chat", "max-tokens stop ignore-eos temp top-k top-p penalty presence-penalty frequency-penalty min-p seed")
@@ -707,6 +707,27 @@ def check_kernel_record(model):
     return live
 
 
+def check_kv_host(directory, model):
+    """--kv-host is a switch of every model command and runs the cache in host memory with the same bytes; its help row names it and its default."""
+    base = ["generate", model, "a", "-n", "1", "--ignore-eos", "--verbose", "--device", "cpu", "--threads", "1"]
+    plain = common.run_process(base, text=True, timeout=120)
+    hosted = common.run_process(base + ["--kv-host"], text=True, timeout=120)
+    assert plain.returncode == 0 and hosted.returncode == 0, (plain.returncode, plain.stderr, hosted.returncode, hosted.stderr)
+    pattern = re.compile(r"^kv: allocated (\d+) bytes", re.M)
+    a, b = pattern.search(plain.stdout), pattern.search(hosted.stdout)
+    assert a and b and int(a.group(1)) > 0 and a.group(1) == b.group(1), (plain.stdout, hosted.stdout)
+    # The short spelling sets the same switch, and a repeated switch in the same spelling is accepted.
+    alias = common.run_process(base + ["-kh"], text=True, timeout=120)
+    again = common.run_process(base + ["--kv-host", "--kv-host"], text=True, timeout=120)
+    assert alias.returncode == 0 and again.returncode == 0, (alias.returncode, alias.stderr, again.returncode, again.stderr)
+    p = common.run_process(["generate", "--help"], text=True, timeout=10)
+    line = next((l for l in p.stdout.splitlines() if l.startswith("  -kh, --kv-host")), "")
+    assert p.returncode == 0 and line and "(default: off)" in p.stdout, (p.returncode, line)
+    # The explicit pool is accepted on the CPU as the device-backed path is.
+    budget = common.run_process(base + ["--kv-host", "--kv-tokens", "128"], text=True, timeout=120)
+    assert budget.returncode == 0 and pattern.search(budget.stdout), (budget.returncode, budget.stderr)
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="llmx_cli_") as directory:
         model = f32.write_model(os.path.join(directory, "tiny-f32.gguf"), f32.tensors(False))
@@ -719,6 +740,7 @@ def run():
         check_known_storage(directory)
         check_alias_values(directory, model)
         budget = check_generate_budget(directory)
+        check_kv_host(directory, model)
         check_console(model)
         live = check_kernel_record(model)
     check_usage_errors()

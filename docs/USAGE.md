@@ -152,6 +152,7 @@ These work for both `chat` and `generate`.
 | `--device D` | `cpu` | Run on a GPU: `vulkan:0`, `rocm:0`. |
 | `--threads N` | 0, as many as the CPU allows | Leave cores free for other work. |
 | `--kv-tokens N` | the model's context | Less memory for a model with a long context. |
+| `--kv-host` | off | Keep the KV cache in host memory when GPU memory is short, such as a long context on one card. |
 | `--verbose` | off | See the prompt's token count, its progress and execution details. |
 
 `llmx chat --help` and `llmx generate --help` list the rest; every flag is in [CLI](CLI.md).
