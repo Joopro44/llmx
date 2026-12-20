@@ -349,7 +349,7 @@ shape blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ff
 output width blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ffn_gate_exps.weight
 an axis short blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ffn_gate_exps.weight
 expert count blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ffn_gate_exps.weight
-a fourth axis of one blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ffn_gate_exps.weight
+a fourth axis past one blk.0.ffn_gate_exps.weight: inference: incompatible tensor layout blk.0.ffn_gate_exps.weight
 missing blk.0.ffn_up_exps.weight: inference: missing tensor blk.0.ffn_up_exps.weight
 shape blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
 shape blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
@@ -359,7 +359,7 @@ shape blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_
 output width blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
 an axis short blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
 expert count blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
-a fourth axis of one blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
+a fourth axis past one blk.0.ffn_up_exps.weight: inference: incompatible tensor layout blk.0.ffn_up_exps.weight
 missing blk.0.ffn_down_exps.weight: inference: missing tensor blk.0.ffn_down_exps.weight
 shape blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
 shape blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
@@ -369,7 +369,7 @@ shape blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ff
 output width blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
 an axis short blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
 expert count blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
-a fourth axis of one blk.0.ffn_down_exps.weight: inference: incompatible tensor layout blk.0.ffn_down_exps.weight
+a fourth axis past one blk.0.ffn_down_exps.weight: inference: invalid tensor storage blk.0.ffn_down_exps.weight
 no backend: inference: missing backend
 a null second backend: inference: missing backend
 attention placed and feed-forward not: inference: placement does not cover every layer

@@ -42,8 +42,14 @@ are implemented in the GPU core.
   own CPU backend at F32. It is not charged to the GPU fit; its rows are
   uploaded to the text model's embedding device through the existing media
   path. Works for `generate --chat`, `logits --chat` and `serve`.
-- `add_text_rows` accepts trailing singleton matrix axes (`[width, vocab, 1, 1]`)
-  as Unsloth writes them.
+- `add_text_rows` and `role_fits` accept trailing singleton matrix axes
+  (`[width, vocab, 1, 1]`, `[in, out, experts, 1]`) as Unsloth writes them.
+- `GGUFModel::release_payload` keeps the file spans (without mappings) after a
+  GPU-only load, so the CPU vision encoder can still read the `[IMG_BREAK]` and
+  `[IMG_END]` marker rows of the target's `token_embd.weight`; `tensor_data`
+  returns null after release and `payload_size` stays 0.
+- `nemochonk` reads the `[IMG]` token id from the vocabulary and sets
+  `ModelPlan::text_position_images`, enabling image rows at text positions.
 
 ## Build
 
@@ -84,10 +90,25 @@ the encoder on the embedding device instead of the CPU. Override `DTYPE`,
 `UBATCH`, `LAYER_SHARES`, `KV_TOKENS`, `CTX_SIZE`, `PORT` and
 `IMAGE_MAX_TOKENS` through the environment.
 
-The fork's CPU tests (`tests/run_tests.py --only cli`) pass. The CPU vision
-path was checked end to end on the two cards with the existing Qwen3.8 model
-and its `mmproj-F16.gguf` (`generate --chat --image` and a `/v1/chat/completions`
-image request both answered, with the encoder not charged to the GPU fit), and
-the Pixtral encoder loaded and encoded a synthetic image from the real
-`mmproj-F16.gguf` header on the CPU backend. The NemoChonk Q8_K_XL model itself
-has not been run yet because its shards are still downloading.
+## Measured on host `ai`
+
+NemoChonk-Nano UD-Q8_K_XL, 2×32 GB gfx906, `--layer-shares 20,20`,
+`--dtype int8`, `--ubatch 512`, `--load-mode auto`, Q8_0 MTP sidecar and
+`mmproj-F16.gguf` with `--mmproj-device cpu`:
+
+- Text only (KV 32768): rocm:0 27.11 GiB weights, 0.23 GiB cache, 0.84 GiB
+  scratch; rocm:1 30.30 GiB weights, 0.28 GiB cache, 0.84 GiB scratch;
+  5-token prompt 60.3 tok/s, 32-token decode 44.8 tok/s.
+- With the Q8_0 MTP sidecar: 5-token prompt 61.1 tok/s, 64-token decode
+  45.6 tok/s on that prompt (drafts kept 2/4, 1/4, 1/4); the reply matches
+  plain decoding.
+- `serve` with MTP and CPU vision: fit `kv_tokens: 69632`,
+  `request_tokens: 32768`; the CPU vision encoder opened in 3.2 s; a
+  134-token image chat prompt answered "A solid pink square." at 61.6 tok/s
+  (MTP kept 18/25 drafts); a text completion decoded at 44.6 tok/s.
+
+The fork's CPU tests (`tests/run_tests.py --only cli,docs`) and the native
+`gguf-shards`, `model-validation`, `load-progress` and `arch-nemochonk`
+tests pass. The CPU vision path was also checked end to end with the Qwen3.8
+model and its `mmproj-F16.gguf` before the NemoChonk files finished
+downloading.

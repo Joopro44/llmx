@@ -642,7 +642,7 @@ void moe_metadata_checks() {
     rejects("router in a dense architecture", [&] { construct(m); });
 }
 
-// The routed roles one by one, on a model that reads every tensor it holds: the router is a matrix with trailing axes of one, and each expert stack is exactly [in, out, experts].
+// The routed roles one by one, on a model that reads every tensor it holds: the router is a matrix with trailing axes of one, and each expert stack is [in, out, experts] with optional trailing axes of one.
 void routed_tensor_checks() {
     const auto base = routed_only();
     construct(base, true); ++checks;
@@ -659,7 +659,9 @@ void routed_tensor_checks() {
             m = base; --m.tensors[i].ne[2];
             rejects("expert count " + name, [&] { construct(m); });
             m = base; m.tensors[i].ne.push_back(1);
-            rejects("a fourth axis of one " + name, [&] { construct(m); });
+            construct(m); ++checks;
+            m = base; m.tensors[i].ne.push_back(2);
+            rejects("a fourth axis past one " + name, [&] { construct(m); });
             continue;
         }
         for (size_t rank = 3; rank <= 4; ++rank) {

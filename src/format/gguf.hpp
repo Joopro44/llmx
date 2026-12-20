@@ -111,6 +111,7 @@ struct GGUFModel {
         size_t first = 0;   // the index of the first tensor it holds; a file's tensors follow one another in the table
     };
     std::vector<Segment> segments;
+    bool released_ = false;   // payload dropped by release_payload: spans stay readable, tensor_data is null and payload_size is 0
     std::vector<size_t> offsets;
     // A tensor made at load from parts of the payload (format/hf_quant.hpp), which has no bytes of its own: tensor_data is null for it and span refuses it.
     // It keeps the index and offset of its first part, so the tensor table stays in file order.
@@ -124,20 +125,21 @@ struct GGUFModel {
     };
     std::map<size_t, Composite> composites;
 
-    // Drop the tensor bytes, keeping the metadata and the tensor table, for a caller whose model no longer reads them in place, which is any model whose every weight a copying backend took.
-    // tensor_data is invalid afterwards.
+    // Drop the tensor bytes and mappings, keeping the metadata, tensor table and file spans, for a caller whose model no longer reads them in place, which is any model whose every weight a copying backend took.
+    // tensor_data is null afterwards; span still names the file bytes, so a later reader such as an image marker row can read them.
     void release_payload() {
         std::vector<uint8_t>().swap(blob);
-        segments.clear();
+        for (Segment& s : segments) s.file.reset();
+        released_ = true;
     }
 
-    // The extent `offsets` address, whichever holds the tensor bytes.
-    size_t payload_size() const { return segments.empty() ? blob.size() : segments.back().base + segments.back().size; }
+    // The extent `offsets` address, whichever holds the tensor bytes; 0 once the payload is released.
+    size_t payload_size() const { return released_ ? 0 : segments.empty() ? blob.size() : segments.back().base + segments.back().size; }
 
-    // Tensor i's bytes, or null while its file is not mapped.
+    // Tensor i's bytes, or null while its file is not mapped or after release_payload.
     const uint8_t* tensor_data(size_t i) const {
-        if (composites.count(i)) return nullptr;
-        if (segments.empty()) return blob.data() + offsets[i];
+        if (released_ || composites.count(i)) return nullptr;
+        if (segments.empty()) return i < offsets.size() && offsets[i] < blob.size() ? blob.data() + offsets[i] : nullptr;
         const Segment& s = segment_of(i);
         return s.file ? s.file->data() + s.start + (offsets[i] - s.base) : nullptr;
     }

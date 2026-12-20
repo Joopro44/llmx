@@ -123,12 +123,20 @@ fi
 if [[ -n "$MTP_PATH" ]]; then
   COMMON+=(--drafter "$MTP_PATH")
 fi
+MMPROJ_ARGS=()
 if [[ -n "$MMPROJ_PATH" ]]; then
-  COMMON+=(--mmproj "$MMPROJ_PATH" --mmproj-device "$MMPROJ_DEVICE")
+  MMPROJ_ARGS=(--mmproj "$MMPROJ_PATH" --mmproj-device "$MMPROJ_DEVICE")
   if [[ -n "$IMAGE_MAX_TOKENS" ]]; then
-    COMMON+=(--image-max-tokens "$IMAGE_MAX_TOKENS")
+    MMPROJ_ARGS+=(--image-max-tokens "$IMAGE_MAX_TOKENS")
   fi
 fi
+args_have_image() {
+  local a
+  for a in "$@"; do
+    case "$a" in --image|-im) return 0 ;; esac
+  done
+  return 1
+}
 
 # Stop Strata only when it is running, and always bring it back on exit.
 STRATA_WAS_RUNNING=0
@@ -189,8 +197,12 @@ case "$cmd" in
   generate)
     [[ $# -ge 1 ]] || die 'usage: run-llmx.sh generate "<prompt>" [extra flags...]'
     prompt="$1"; shift
+    extra=()
+    if [[ -n "$MMPROJ_PATH" ]] && { [[ "${WITH_MMPROJ:-0}" == 1 ]] || args_have_image "$@"; }; then
+      extra=("${MMPROJ_ARGS[@]}")
+    fi
     run_llmx generate "$MODEL_IN_CONTAINER" "$prompt" \
-      "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-$KV_DEFAULT}" "$@"
+      "${COMMON[@]}" "${extra[@]}" --kv-tokens "${KV_TOKENS:-$KV_DEFAULT}" "$@"
     ;;
   bench)
     run_llmx bench --model "$MODEL_IN_CONTAINER" \
@@ -202,7 +214,7 @@ case "$cmd" in
       kv=(--kv-tokens "$KV_TOKENS")
     fi
     run_llmx serve "$MODEL_IN_CONTAINER" \
-      "${COMMON[@]}" "${kv[@]}" \
+      "${COMMON[@]}" "${MMPROJ_ARGS[@]}" "${kv[@]}" \
       --host 0.0.0.0 --port "$PORT" --no-auth \
       --ctx-size "$CTX_SIZE" --max-seqs 1 --state-checkpoints 0 \
       --host-cache-bytes "$HOST_CACHE" "$@"

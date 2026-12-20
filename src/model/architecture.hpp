@@ -77,7 +77,10 @@ struct Role {
 inline bool role_fits(const Role& role, const std::vector<uint64_t>& shape, uint32_t type) {
     if (role.kind == RoleKind::experts) {
         const bool run = !role.tensor_rows || (role.first_row <= role.tensor_rows && role.out <= role.tensor_rows - role.first_row);
-        return run && shape.size() == 3 && shape[0] == role.in && shape[1] == (role.tensor_rows ? role.tensor_rows : role.out) && shape[2] == role.experts;
+        // Some converters keep trailing singleton axes on the expert stacks (e.g. Unsloth's [in, out, experts, 1]).
+        bool valid = run && shape.size() >= 3 && shape[0] == role.in && shape[1] == (role.tensor_rows ? role.tensor_rows : role.out) && shape[2] == role.experts;
+        for (size_t d = 3; d < shape.size(); ++d) valid = valid && shape[d] == 1;
+        return valid;
     }
     if (role.kind == RoleKind::table && role.sides)
         return shape.size() == 3 && shape[0] == role.in && shape[2] == role.sides && shape[1] * role.sides == role.out && type == quant::GGML_TYPE_F32;

@@ -159,6 +159,8 @@ public:
         p.context_length = size_t(c.context_length);
         p.residual = size_t(S * E);
         p.embed_copies = size_t(S);
+        // Pixtral image rows replace the [IMG] placeholder rows at text positions, in every residual stream.
+        if (c.image_id) p.text_position_images = c.image_id;
         const size_t k = size_t(c.n_expert_used), q = size_t(NH * HD);
         p.slots.assign(slot_count, 0);
         p.slots[0] = size_t(S * E);
