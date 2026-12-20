@@ -276,7 +276,7 @@ base | Sparse attention | attention over the key blocks a row selected, and the 
 shape | Sparse attention | one decode row a head; _gated applies the output gate | llmx_sparse_attention_vec{,256} llmx_sparse_attention_vec_merge{,256}{,_gated}
 shape | Sparse attention | a few rows, scores then values in two launches, two heads a block; _terms where the model adds score terms | llmx_sparse_scores_few2{,_terms} llmx_sparse_values_few2{,_terms}
 shape | Sparse attention | 8 rows or more in tiles; _terms where the model adds score terms | llmx_sparse_{scores,values}_tile{,_terms}
-base | Indexed attention: choosing positions | pools the index, scores its groups for a row and picks the best ones | llmx_kv_index_pool llmx_kv_index_scores llmx_kv_index_select llmx_kv_index_all llmx_indexer_scores llmx_raw_index_scores llmx_topk_rows
+base | Indexed attention: choosing positions | pools the index, scores its groups for a row and picks the best ones | llmx_kv_index_pool llmx_kv_index_scores llmx_kv_index_select llmx_kv_index_all llmx_indexer_scores llmx_indexer_scores_batch llmx_indexer_scores_rows llmx_raw_index_scores llmx_topk_rows
 base | Linear attention (gated delta) | the recurrent state's update and read | llmx_gated_delta_rule
 shape | Linear attention (gated delta) | several steps a token or a decay floor | llmx_gated_delta_product
 shape | Linear attention (gated delta) | the whole step, norms and gates included, in one launch | llmx_delta_step

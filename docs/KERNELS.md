@@ -630,7 +630,7 @@ An op's own kernel is the one it cannot do without, and a shape the only kernel 
 
 | Kernel | Kind | What it does, or when it is chosen | Cards |
 |---|---|---|---|
-| `llmx_kv_index_pool`<br>`llmx_kv_index_scores`<br>`llmx_kv_index_select`<br>`llmx_kv_index_all`<br>`llmx_indexer_scores`<br>`llmx_raw_index_scores`<br>`llmx_topk_rows` | own | pools the index, scores its groups for a row and picks the best ones | all |
+| `llmx_kv_index_pool`<br>`llmx_kv_index_scores`<br>`llmx_kv_index_select`<br>`llmx_kv_index_all`<br>`llmx_indexer_scores`<br>`llmx_indexer_scores_batch`<br>`llmx_indexer_scores_rows`<br>`llmx_raw_index_scores`<br>`llmx_topk_rows` | own | pools the index, scores its groups for a row and picks the best ones | all |
 
 ### Linear attention (gated delta)
 

@@ -295,6 +295,46 @@ prefill time and sparse-attention work: with ~167-token prompts the p4 sum of
 per-request decode rates is 144.5 tok/s, and with ~487-token prompts 132.8
 tok/s, still above 120.
 
+### Long-context indexer and top-k optimization
+
+NemoChonk's eight sparse-MQA layers score every visible token with a 4 x 128
+F32 indexer before selecting top-2048. At 64k context this dominated decode:
+the old row kernel read each key once per query head and once per sequence, so
+p8's shared prefix was read 32 times over. The GPU backend now routes f32 token
+keys with no candidate blocks or first positions to two shared-key kernels:
+
+- `llmx_indexer_scores_batch` for decode's few rows: a block 8 rows by 16
+  positions of 256 threads loads each position's key once for all rows and
+  heads, loading a row's own block only where the tile's rows disagree.
+- `llmx_indexer_scores_rows` for prefill: one view's rows in supergroups of
+  256, a block 32 rows by 16 positions of 256 threads loads a key tile once and
+  reuses it over chunks of 32 rows, staging one head's queries at a time.
+
+Both keep every dot one `fmaf` chain in d order and the head sum in h order, so
+every score keeps the old kernel's bits. `llmx_topk_rows` now uses an 8-bit
+radix select (four passes instead of eight), and `topk_select` runs one block
+per row when the rows fill the device and splits shorter row batches into
+enough chunks for about two blocks a compute unit.
+
+With `TENSOR_WIDTH=2 MTP_FILE=off MMPROJ_FILE=off KV_TYPE=int8 KV_HOST=1
+CTX_SIZE=1048576 KV_TOKENS=1048576 MAX_SEQS=8` and `--state-checkpoints 8`
+(chat route, shared base document, no MTP or vision), 64k depth:
+
+| Workload (depth 64k) | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `tg512` p4, aggregate decode | 27.6 tok/s (77.4 s) | **87.1 tok/s (24.1 s)** | 3.2x |
+| `tg512` p8, aggregate decode | 30.5 tok/s (135.6 s) | **137.5 tok/s (31.9 s)** | 4.5x |
+| `pp4096` p4, aggregate prefill | 343.5 tok/s (48.5 s) | **414.1 tok/s (40.1 s)** | 1.2x |
+| `pp4096` p8, aggregate prefill | 341.6 tok/s (96.5 s) | **407.8 tok/s (80.7 s)** | 1.2x |
+
+The profiled p8 64k decode indexer dropped from 2.22 s to 0.21 s per member
+(1.75 s `llmx_indexer_scores` plus 0.47 s tile to 0.21 s batch), from 56% of
+device time to 8.7%; base BF16 matmul and MoE remain the decode limit. Prefill
+at 64k is now led by the exact BF16 matmuls (44.5% of profiled device time),
+with the row indexer at 16.7% and sparse int8 attention at 14.5%. Greedy
+outputs match the old build at depth 0 (distinct prompts) and depth 4k (shared
+prefix), and p4/p8 prefix reuse is unchanged (`cache_n` 66048 at depth 64k).
+
 ### Parallel requests (p4 / p8) and MTP
 
 `serve` with `MAX_SEQS=4` (`CTX_SIZE=32768`) and `MAX_SEQS=8` (`CTX_SIZE=16384`),

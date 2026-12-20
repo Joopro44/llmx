@@ -54,6 +54,8 @@ constexpr size_t kBlockTokens = 64;        // tokens a KV block holds
 static_assert(kBlockTokens % 8 == 0, "a prompt tile reads one KV block");
 constexpr size_t kRawIndexRows = 16, kRawIndexThreads = 256;   // llmx_raw_index_scores' rows a block and its threads (kernels/f32.gpu)
 constexpr size_t kIndexTileRows = 16, kIndexTilePositions = 32, kIndexTileThreads = 128, kIndexTileFixed = 16 * 32 * 4;   // llmx_indexer_scores_tile's tile and its static shared bytes (kernels/f32.gpu)
+constexpr size_t kIndexBatchRows = 8, kIndexBatchPositions = 16;   // llmx_indexer_scores_batch's tile (kernels/f32.gpu)
+constexpr size_t kIndexRowsGroup = 256, kIndexRowsRows = 32, kIndexRowsPositions = 16;   // llmx_indexer_scores_rows' supergroup, row chunk and position tile (kernels/f32.gpu)
 constexpr size_t kIndexIntRows = 32, kIndexIntPositions = 128, kIndexIntDim = 128;   // llmx_indexer_scores_int's tile and the one dim it reads (kernels/f32.gpu)
 constexpr size_t kSparseWideRows = 8, kSparseTileWide = 128;   // the rows from which the sparse tile pair runs, and its tile width (kernels/f32.gpu, kSparseTileWide)
 constexpr size_t kSparseTileHeads32 = 32, kSparseTileWide32 = 256;   // the heads up to which the pair's 32-head build runs, and its tile width (kernels/f32.gpu, kSparseTileWide32)
@@ -4096,11 +4098,39 @@ public:
         unsigned kf = unsigned(key_format), kws = u32(key_words);
         // Two tile blocks fit a unit: half its shared memory under HIP, where a block may take it all, and a block's cap under CUDA, whose units hold two such blocks (Api::shared_block_cap).
         // Rows of a view in runs of kIndexTileRows share each decoded key in the tile kernel, taken where its work fills the device (tile_fills_twice); rows a view each, as decode's, keep a block a row.
-        const size_t tile_shared = size_mul(size_add(kIndexTileRows, kIndexTilePositions), size_mul(dim + 4, sizeof(float))), tile_bytes = size_add(tile_shared, kIndexTileFixed);
-        const bool fills = dim % 4 == 0 && rows >= size_mul(n_views, kIndexTileRows / 4) && tile_bytes <= (Api::shared_block_cap ? dev_.caps.shared_bytes : dev_.caps.shared_bytes / 2) &&
-            tile_fills_twice(dev_.caps, tile_bytes, kIndexTileRows, kIndexTilePositions, rows, n);
+        const size_t stride = size_add(dim, 4);
+        const size_t shared_limit = Api::shared_block_cap ? dev_.caps.shared_bytes : dev_.caps.shared_bytes / 2;
+        const size_t tile_shared = size_mul(size_add(kIndexTileRows, kIndexTilePositions), size_mul(stride, sizeof(float))), tile_bytes = size_add(tile_shared, kIndexTileFixed);
         bool has_first = false;
         for (size_t vi = 0; vi < n_views; ++vi) has_first = has_first || views[vi].first != 0;
+        // f32 token keys take the shared-key kernels: decode's few rows share keys across rows and heads, and a view's many rows share a key tile across supergroups of rows.
+        const size_t batch_shared = size_mul(size_add(size_add(size_mul(kIndexBatchPositions, stride), size_mul(size_mul(kIndexBatchRows, heads), stride)),
+                                                                 size_mul(size_mul(kIndexBatchRows, kIndexBatchPositions), heads)), sizeof(float));
+        const size_t rows_dynamic = size_mul(size_add(kIndexRowsPositions, kIndexRowsRows), size_mul(stride, sizeof(float)));
+        const size_t rows_shared = size_add(rows_dynamic, size_mul(kIndexRowsRows, sizeof(unsigned)));
+        if (!bn && !has_first && key_format == ModelFormat::f32 && tokens == 1 && dim % 4 == 0 && heads <= 8) {
+            if (rows <= kIndexBatchRows && batch_shared <= shared_limit) {
+                const Args args(o, qp, aux, tab, wp, nn, u32(rows), h, d, w_scale, (unsigned)kBlockTokens, bf, rf, width);
+                launch(kIndexerScoresBatch, u32((n + kIndexBatchPositions - 1) / kIndexBatchPositions), u32((rows + kIndexBatchRows - 1) / kIndexBatchRows), args, 1, kThreads,
+                       u32(batch_shared));
+                return;
+            }
+            if (rows > kIndexBatchRows && rows_shared <= shared_limit) {
+                size_t row0 = 0;
+                for (size_t vi = 0; vi < n_views; ++vi) {
+                    const size_t nq = views[vi].nq;
+                    if (nq) {
+                        const Args args(o, qp, aux, tab, wp, nn, u32(row0), u32(nq), h, d, w_scale, (unsigned)kBlockTokens, bf, rf, width);
+                        launch(kIndexerScoresRows, u32((n + kIndexRowsPositions - 1) / kIndexRowsPositions), u32((nq + kIndexRowsGroup - 1) / kIndexRowsGroup), args, 1, kThreads,
+                               u32(rows_dynamic));
+                    }
+                    row0 += nq;
+                }
+                return;
+            }
+        }
+        const bool fills = dim % 4 == 0 && rows >= size_mul(n_views, kIndexTileRows / 4) && tile_bytes <= shared_limit &&
+            tile_fills_twice(dev_.caps, tile_bytes, kIndexTileRows, kIndexTilePositions, rows, n);
         if (!has_first) {
             const Ruled tile_rule = plan(gpu_plan::Op::index_scores, kIndexScoreRows, {{kAnyT, kAnyT, kAnyT}, rows, dim, 1, 1, (uint16_t)((key_format == ModelFormat::fp4_power ? gpu_plan::kFp4Keys : 0) | (fills ? gpu_plan::kFills : 0))});
             const gpu_plan::Pick tile = tile_rule.pick;
@@ -6101,9 +6131,20 @@ private:
         const unsigned* l = (const unsigned*)f32(lens);
         unsigned nn = u32(n), st = u32(stride), pk = u32(picks), of = offset, md = mode, bs = u32(block_size), it = u32(items);
         // A long row of mode 0 runs as chunks a block and a merge over their picks, the same ids (kernels/f32.gpu, modes 2 and 3).
-        const size_t chunk = dev_.profile.topk_chunk, need = mode == 0 ? topk_work_bytes(rows, items, picks) : 0;
+        // Rows enough to fill the device run one block a row; fewer rows split each row into enough chunks to fill about two blocks a unit, as the profile's chunk allows.
+        size_t chunk = dev_.profile.topk_chunk;
+        if (mode == 0 && chunk && picks && picks <= chunk && items > chunk) {
+            const size_t units = std::max(1u, dev_.caps.compute_units);
+            if (rows >= units) chunk = items;
+            else {
+                const size_t want = std::max<size_t>(1, (2 * units + rows - 1) / rows);
+                chunk = std::max(chunk, (items + want - 1) / want);
+            }
+        }
+        const size_t chunks = chunk && picks && picks <= chunk ? items / chunk : 0;
+        const size_t need = mode == 0 && chunks >= 2 ? size_mul(size_mul(rows, size_mul(chunks, picks)), sizeof(unsigned)) : 0;
         if (need) {
-            const size_t chunks = items / chunk, cands = chunks * picks;
+            const size_t cands = chunks * picks;
             // The fit prices this buffer (scratch_sizes, slot 16); only a selection wider than its widths grows it here.
             if (!topk_work_ || topk_work_->size() < need) topk_work_ = alloc(need, Memory::device);
             unsigned* w = (unsigned*)as_gpu<Api>(*topk_work_).data();
@@ -8424,7 +8465,7 @@ private:
     }
     // Kernels whose arguments or grid follow the decode position: a ring slot, the count of pooled groups or the first row an index pool writes, so no two tokens' runs share an exec (docs/src/backends-gpu.md, Runs).
     static constexpr bool positional(Kernel k) {
-        return k == kCompressPool || k == kIndexerScores || k == kIndexerScoresTile || k == kIndexerScoresInt || k == kTopkRows || k == kKvIndexPool ||
+        return k == kCompressPool || k == kIndexerScores || k == kIndexerScoresTile || k == kIndexerScoresBatch || k == kIndexerScoresRows || k == kIndexerScoresInt || k == kTopkRows || k == kKvIndexPool ||
                k == kKvIndexScores || k == kKvIndexScoresTile || k == kKvIndexSelect || k == kKvIndexSelectWide || k == kKvIndexSelectCoop;
     }
     // A fused step's launch, which writes only the outputs moe_step forgets after it.
