@@ -44,10 +44,13 @@ only the account's workspace tools and permitted MCP tools. In account mode,
 - `POST /api/import` with exported JSON creates a new chat with fresh identifiers. For a compacted copy the review dialog also supplies `compacted_from: {id, leaf}`. The server verifies the saved source and records its active leaf. Exports omit this link.
 - The saved chat snapshot also supplies `chat_tools`. A linked copy can opt into `search_chat_history` with a literal `query` of up to 160 characters. Only the pinned branch is searched. Optional `order` selects recent matches (`recent`, the default), the oldest match (`first`) or the newest match (`last`). A request can include its final reply across tool calls. The limit is five excerpts of up to 360 characters each, from completed user or assistant text.
 - `POST /api/chats/{id}/context-size` accepts the current `leaf` and returns `{count}` for the rendered prompt. Add `original: true` for the source branch pinned at compaction or `preview` with the proposed user and assistant text messages for a draft. It never creates a run.
+- Photo search is off until `settings.tools` contains one configured photo tool alias. Show its possible recipients before enabling it in the conversation.
+  Include `photo_attachment:true` on a new run only for one PNG or JPEG attached by the user for that turn. Leave it out for restored or reused attachments and retries.
+  The model can ask for `search_image` with an empty object. Chat binds the new attachment's data URL as `image` to the selected provider tool once in that run. Enabling the tool is the consent, so the call never waits for approval, and Chat keeps the bound image outside the model payload and tool journal.
 - `POST /api/chats/{id}/runs` with `{content,attachments:[],parent_id,settings}` adds a user message then starts a run. Parent may be null for a root branch. With `{regenerate:true,parent_id: USER_MESSAGE_ID,settings}`, reuse that user message and start an alternative response. Returns `{run}`.
 - `GET /api/runs/{id}/events?after=N`: SSE with monotonically increasing `id`, `event: update`, and JSON `{seq,kind,data,time}`. Reconnect sends `Last-Event-ID`. Persisted events replay after the cursor. The stream closes after its terminal state has been delivered. A browser disconnect does not cancel generation.
 - `POST /api/runs/{id}/cancel` requests cancellation. It does not promise to undo an external tool action.
-- `POST /api/runs/{id}/approve` with `{call_id,allow,remember:false}` resolves a pending tool call. Remembered allowance covers later calls to the same tool in this run, including different arguments. Denial resolves the specified call.
+- `POST /api/runs/{id}/approve` with `{call_id,allow,remember:false}` resolves a pending tool call. For model tools, remembered allowance covers later calls to the same tool in this run, including different arguments. Denial resolves the specified call.
 - `POST /api/tokenize` with `{text}` returns the upstream response, for optional draft estimates only.
 
 An SSE `delta` carries `message_id` and appended `content`/`reasoning` text. It may
@@ -78,6 +81,10 @@ Each tool has a `connection` string. A server record has `id`, `name`, `kind`
 seconds and milliseconds. Unmeasured values are null. Workspace has mixed approval
 policy (`approval: null`), with the effective policy on each tool. Counts refer to
 tools exposed by this companion, not an unlimited remote inventory.
+A remote tool whose `_meta["llmx.chat/enabledWith"]` names another tool of the same
+non-photo server has `enabled_with`, that tool's Chat name. It has no selection of
+its own: a conversation that selects the named tool offers it too. A tool that
+names itself, a missing tool or a non-string is left out of the catalogue.
 
 `POST /api/tools/test` accepts only `{server: configured_id}` and returns the same
 snapshot after discovery. Unknown IDs return 404, malformed bodies 400, and a
@@ -234,7 +241,7 @@ one UTF-8 text attachment with the original filename and page headings. The serv
 requests reader modules and supporting assets from the signed-in companion
 origin only when opening a PDF.
 
-Message: `{id,chat_id,parent_id,role,content,reasoning,attachments,tool_calls,tool_call_id,run_id,status,created,usage,timings,context,request,finish_reason}`. Optional fields may be absent. A completed assistant message carries the model's `finish_reason` when supplied. Tool call records have `{id,name,arguments,status,result,duration_ms,error}`. Status can be `pending`, `approval`, `running`, `completed`, `denied`, `failed`, `cancelled` or `interrupted`. Tool outputs remain independent messages for model history.
+Message: `{id,chat_id,parent_id,role,content,reasoning,attachments,tool_calls,tool_call_id,run_id,status,created,usage,timings,context,request,finish_reason}`. Optional fields may be absent. A completed assistant message carries the model's `finish_reason` when supplied. Tool call records have `{id,name,arguments,status,result,duration_ms,error}`, and a call that has started running also `started_at` in Unix seconds. Status can be `pending`, `approval`, `running`, `completed`, `denied`, `failed`, `cancelled` or `interrupted`. Tool outputs remain independent messages for model history.
 
 The renderer opens tool arguments when the call first requires approval or a
 pending approval is loaded. When a streamed tool update changes a focused call,

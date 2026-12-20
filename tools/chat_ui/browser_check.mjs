@@ -1947,6 +1947,109 @@ try {
     assert(accountNetwork.some(({url, status}) => status === 200 && new URL(url).pathname.startsWith('/account/bob/api/runs/')));
     assert.deepEqual(errors, [], 'account browser exceptions');
     console.log('PASS: shared-browser account change reloads stale tabs and isolates drafts and history');
+  } else if (process.argv.includes('--photo-search-only')) {
+    await signIn();
+    // A finished reply shows its text before the run ends, and #send stays hidden until then.
+    const sendIdle = "!document.querySelector('#send').hidden && !document.querySelector('#send').disabled";
+    await fill('#draft','Find similar items.');
+    const attachPhoto = () => evaluate(`(() => {
+      const transfer = new DataTransfer();
+      const raw = atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBy0AAAAASUVORK5CYII=');
+      transfer.items.add(new File([Uint8Array.from(raw,c=>c.charCodeAt(0))], 'sample-chair.png', {type:'image/png'}));
+      const picker = document.querySelector('#file-input');
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    const selectPhotoProvider = (provider) => evaluate(`(() => {
+      const chooser = document.querySelector('#photo-search-provider');
+      chooser.value = ${JSON.stringify('photos__search_image_' + provider)};
+      chooser.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    await click('#chat-settings-toggle');
+    await wait("document.querySelector('#photo-search-enabled')?.checkVisibility()", 'photo search in conversation settings');
+    assert.equal(await evaluate("document.querySelector('#photo-search-enabled').checked"), false);
+    await click('#photo-search-enabled');
+    await wait("document.querySelector('#photo-search-provider').value.endsWith('_lens')", 'default photo provider');
+    assert.deepEqual(await evaluate("Array.from(document.querySelector('#photo-search-provider').options, option => option.value)"),
+      ['photos__search_image_lens', 'photos__search_image_yandex'], 'Google Lens first, Yandex Images on its own');
+    assert.equal(await evaluate("document.querySelector('.photo-recipients').textContent"),
+      'Photos you ask about go to Google Lens, or to Yandex Images if Google Lens fails.');
+    // The page reader has no setting of its own: web search turns it on and says so.
+    assert.equal(await evaluate("document.querySelector('#tool-settings input[value=web__read_page]')"), null, 'page reader has its own setting');
+    assert.equal(await evaluate("document.querySelector('#tool-settings input[value=web__search_web]').closest('label').querySelector('.tool-companions')?.textContent"),
+      'Also turns on web__read_page');
+    await click('#tool-settings input[value=web__search_web]');
+    await click('#chat-settings-toggle');
+    await attachPhoto();
+    await wait("document.querySelector('.photo-destination')", 'recipients before sending');
+    assert.equal(await evaluate("document.querySelector('#attachments button.photo-search')"), null);
+    await cdp('Emulation.setDeviceMetricsOverride',{width:320,height:800,deviceScaleFactor:1,mobile:true});
+    await wait("innerWidth===320", 'phone');
+    await screenshot('photo-composer.png');
+    assert(await evaluate(`(() => {
+      const disclosure = document.querySelector('.photo-destination');
+      return disclosure.getBoundingClientRect().right <= innerWidth && disclosure.scrollWidth <= disclosure.clientWidth;
+    })()`), 'photo recipient disclosure fits at phone width');
+    // Turning photo search on is the consent: no tool call of the reply asks for approval.
+    await evaluate(`window.photoApprovals = 0; new MutationObserver(() => {
+      if (document.querySelector('.approval')) window.photoApprovals++;
+    }).observe(document.body, {childList:true, subtree:true})`);
+    await pointerClick('#send');
+    // The status line names the running search and counts its seconds, so a slow provider never looks stuck.
+    // The route may fall back to Yandex Images inside the call, so the line names both providers.
+    await wait("/^Searching the photo with Google Lens or Yandex Images\u2026 [0-9]+ s$/.test(document.querySelector('.live-phase')?.textContent)", 'photo search status line');
+    await wait("/^Searching the photo with Google Lens or Yandex Images\u2026 [1-9][0-9]* s$/.test(document.querySelector('[data-tool-call] .tool-activity')?.textContent)", 'photo search seconds');
+    await wait("/^Searching the web: chair source\u2026 [0-9]+ s$/.test(document.querySelector('.live-phase')?.textContent)", 'web search status line');
+    assert.equal(await evaluate("[...document.querySelectorAll('.tool-activity')].map(e => e.textContent).find(t => t.startsWith('1 match'))?.replace(/[0-9.]+ s$/, 'N s')"),
+      '1 match from Google Lens in N s');
+    await wait("/^Reading maker\.test\u2026 [0-9]+ s$/.test(document.querySelector('.live-phase')?.textContent)", 'page reader status line');
+    await wait("document.body.innerText.includes('Photo and web lookup finished.') && " + sendIdle, 'photo and web searches complete');
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('.tool-activity')].map(e => e.textContent.replace(/[0-9.]+ s$/, 'N s'))"),
+      ['1 match from Google Lens in N s', '2 results in N s', 'page read in N s']);
+    assert.equal(await evaluate('window.photoApprovals'), 0, 'no approval prompt');
+    assert(await evaluate("!!document.querySelector('details[open] [aria-label=\"Photo search results\"] a[href=\"https://candidate.test/sign\"]')"));
+    assert(await evaluate("document.querySelector('.tool-body').textContent.includes('Possible visual matches from Google Lens')"));
+    await click('#chat-settings-toggle');
+    await selectPhotoProvider('yandex');
+    assert.equal(await evaluate("document.querySelector('.photo-recipients').textContent"), 'Photos you ask about go to Yandex Images.');
+    await click('#chat-settings-toggle');
+    await fill('#draft', 'Find this using Yandex');
+    await attachPhoto();
+    await wait("document.querySelector('.photo-destination')?.textContent === 'Photos you ask about go to Yandex Images.'", 'scoped recipient disclosure');
+    await pointerClick('#send');
+    await wait("document.querySelector('.live-phase')?.textContent.startsWith('Searching the photo with Yandex Images\u2026')", 'other provider status line');
+    await wait("document.body.innerText.includes('Yandex attempted.') && " + sendIdle, 'Yandex response');
+    assert(await evaluate("!![...document.querySelectorAll('details[open] .tool-search-empty')].find(e=>e.textContent.includes('No visual matches returned.'))"));
+    assert.equal(await evaluate('window.photoApprovals'), 0, 'no approval prompt after a provider change');
+    await fill('#draft', 'This photo is for context. Do not search.');
+    await attachPhoto();
+    await wait("document.querySelector('.photo-destination')", 'ordinary attached photo');
+    await pointerClick('#send');
+    await wait("document.body.innerText.includes('No photo search requested.') && " + sendIdle, 'model declines to search');
+    await evaluate("[...document.querySelectorAll('.message.assistant [data-action=retry]')].at(-1).click()");
+    await wait("document.body.innerText.includes('Retry finished.') && " + sendIdle, 'regenerated reply');
+    await evaluate("[...document.querySelectorAll('.message.user [data-action=edit]')].at(-1).click()");
+    await wait("document.querySelector('.photo-destination')?.textContent.includes('Reattach')", 'edit photo is ineligible');
+    await fill('#draft', 'Plain edited attachment');
+    await pointerClick('#send');
+    await wait("document.body.innerText.includes('Edit kept the photo local.') && " + sendIdle, 'edited reply');
+    await fill('#draft', 'Restore the attachment draft');
+    await attachPhoto();
+    await wait("document.querySelector('.photo-destination')?.textContent.includes('Yandex Images')", 'fresh photo in draft');
+    await wait("Object.keys(sessionStorage).some(key=>key.startsWith('llmx-draft:') && JSON.parse(sessionStorage.getItem(key)).attachments.length)", 'saved draft');
+    assert(await evaluate(`(() => {
+      const key = Object.keys(sessionStorage).find(key=>key.startsWith('llmx-draft:') && JSON.parse(sessionStorage.getItem(key)).attachments.length);
+      const draft = JSON.parse(sessionStorage.getItem(key));
+      if (draft.attachments[0].photo_search) return false;
+      draft.attachments[0].photo_search = 'photos__search_image_yandex';
+      sessionStorage.setItem(key, JSON.stringify(draft));
+      return true;
+    })()`), 'selection is not saved and the fixture can emulate an older draft');
+    await reloadDocument();
+    await wait("document.querySelector('.photo-destination')?.textContent.includes('Reattach')", 'restored photo is ineligible');
+    await pointerClick('#send');
+    await wait("document.body.innerText.includes('Restored file stayed local.')", 'restored draft reply');
+    console.log('PASS: model-directed photo and web search without a prompt, live search status, named recipients, and local stale attachments');
   } else if (searchResultsMode) {
     await signIn();
     const origin = 'https://pictures.example.invalid';
@@ -1959,7 +2062,10 @@ try {
     ]};
     const mcp = {content:[{type:'text', text:JSON.stringify(payload)}]};
     const makeCall = (id, result, status='completed') => ({id, name:'local_search_images', arguments:'{}', status, result});
-    const calls = [makeCall('text-result',mcp),makeCall('structured',{structuredContent:payload,content:[]}),
+    const photo = (id, data) => ({...makeCall(id,{content:[{type:'text',text:JSON.stringify(data)}]}),
+      name:'photos__search_image', photo_search:true});
+    const calls = [photo('match',{results:[{title,url:sourcePage},{title:'invalid',url:'javascript:alert(1)'}]}),
+      photo('unavailable',{results:[],warning:'Provider requires a browser.'}),makeCall('text-result',mcp),makeCall('structured',{structuredContent:payload,content:[]}),
       makeCall('sdk-string',{...mcp,structuredContent:{result:mcp.content[0].text}}),
       makeCall('structured-empty',{...mcp,structuredContent:{images:[]}}),
       makeCall('failed',{...mcp,isError:true},'failed'),makeCall('empty',{images:[]}),makeCall('ordinary',{value:42}),
@@ -1973,6 +2079,8 @@ try {
     const tool = '[data-tool-call="text-result"]';
     await wait(`document.querySelector('${tool}')`, 'image search tool');
     await pointerClick(tool+' > details > summary');
+    assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('[data-tool-call=match] .tool-search-results a'),a=>[a.textContent,a.href])"),[[title,sourcePage]]);
+    assert.equal(await evaluate("document.querySelector('[data-tool-call=unavailable] .tool-search-empty').textContent"),'Provider requires a browser.');
     const list = tool+' .tool-image-results';
     const visible = await evaluate(`Array.from(document.querySelectorAll('${list} a'), a=>[a.textContent,a.href,a.target,a.rel])`);
     const expected = [[title,origin+'/aurora.jpg'],['Source',sourcePage],['Thumbnail',origin+'/thumb.jpg'],['Clouds',origin+'/clouds.png']];

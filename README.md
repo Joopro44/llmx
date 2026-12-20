@@ -54,7 +54,7 @@ Without curl 8.4, download a GGUF file yourself and pass its path.
 | `inkling2_loop` ([details](docs/INKLING2.md)) | Inkling-2-Mini | Supported | Supported | Supported | Supported |
 | `minimax-m3` ([details](docs/MINIMAX.md)) | MiniMax-M3.1-Flash | Supported | In development | In development | Supported |
 | `sensenova_loop` ([details](docs/SENSENOVA.md)) | SenseNova-Loop-9B | Supported | In development | In development | Untested |
-| `nemochonk` ([details](docs/NEMOCHONK.md)) | Mistral 5 Nano (Preview), Mistral 5 Flash (Preview) | In development | Planned | Planned | Untested |
+| `nemochonk` ([details](docs/NEMOCHONK.md)) | Mistral 5 Nano (Preview), Mistral 5 Flash (Preview) | Supported | Planned | Supported (Nano) | Untested |
 | Hy4, GLM-5.3 | | Planned | Planned | Planned | Planned |
 
 Which file of a model to download, the weight types each device runs, image input and notes on each family are in [Models](docs/MODELS.md).
@@ -88,7 +88,7 @@ Run `llmx bench --model FILE` to measure your own machine.
 ## Install
 
 - **Download** the Linux or Windows archive from the [releases page](https://github.com/mxxm-t/llmx/releases); the Windows ROCm zip is there too.
-- **Docker:** `ghcr.io/mxxm-t/llmx:X.Y.Z-vulkan`, `X.Y.Z-rocm7` and `X.Y.Z-rocm10` run `llmx`, and `chat-X.Y.Z` the chat companion; [docker/compose.yaml](docker/compose.yaml) runs the server and the companion together.
+- **Docker:** `ghcr.io/mxxm-t/llmx:X.Y.Z-vulkan`, `X.Y.Z-rocm7` and `X.Y.Z-rocm10` run `llmx`, and `X.Y.Z-chat` the chat companion; two downloaded files, `docker/compose.yaml` and `docker/up.sh`, and `bash up.sh MODEL.gguf` [deploy](docker/README.md) the server with Chat, its login, web and image search and HTTPS from the published images.
 - **Build** from source with CMake and a C++17 compiler ([BUILD](docs/BUILD.md)).
 
 [Install](docs/INSTALL.md) says which download to take, how to check it, what a GPU needs and what to do when llmx does not start.
@@ -171,14 +171,14 @@ For users:
 - [Several GPUs](docs/SEVERAL-GPUS.md): one model over several cards, as a layer split or tensor groups.
 - [MoE offload](docs/EXPERT-OFFLOAD.md): a mixture-of-experts model larger than your GPUs, its experts in system memory.
 - [Precision](docs/DTYPES.md): which `--dtype` to use, what each value runs on each device, and what `int8` gives up.
+- [Serving](docs/SERVING.md): running a server for one or many users, watching it and fixing problems.
+- [Conversation cache](docs/CONVERSATION-CACHE.md): keeping conversations in RAM and on disk, also across restarts.
 - [Faster replies](docs/FASTER-REPLIES.md): drafters, which one fits your model, and how to turn it on.
 - [Images](docs/IMAGES.md): sending images to a model that reads them.
 - [Chat UI](docs/CHAT-UI.md): a browser chat for your server, with reply statistics and a live monitor.
 - [Tuning](docs/TUNING.md): measuring one user and many, and the settings that change speed.
 - [Troubleshooting](docs/TROUBLESHOOTING.md): what a message means and what to do.
 - [CLI](docs/CLI.md): every command and flag.
-- [SERVING](docs/SERVING.md): running a server for one or many users, watching it and fixing problems.
-- [CONVERSATION-CACHE](docs/CONVERSATION-CACHE.md): keeping conversations in RAM and on disk, also across restarts.
 - [API](docs/API.md): the server's HTTP routes, fields, replies and errors.
 - [BUILD](docs/BUILD.md): building on each platform; [RELEASE](docs/RELEASE.md): what the downloads and images hold.
 

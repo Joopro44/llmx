@@ -72,6 +72,9 @@ class ToolRegistry:
             label = item.get("label", name)
             headers = item.get("headers", {})
             approval = item.get("approval", True)
+            photo = item.get("photo_search", False)
+            if not isinstance(photo, bool):
+                raise ValueError("Invalid photo search setting")
             if (not isinstance(name, str) or not name or name in names or
                     not isinstance(label, str) or not label.strip() or
                     not isinstance(url, str) or not isinstance(headers, dict) or
@@ -96,7 +99,7 @@ class ToolRegistry:
                 checked_headers[key] = value
             names.add(name)
             servers.append({"name": name, "label": label.strip(), "url": url, "headers": checked_headers,
-                            "approval": approval, "session_id": None, "protocol_version": None,
+                            "approval": approval, "photo_search": photo, "session_id": None, "protocol_version": None,
                             "initialized": False, "init_lock": threading.Lock(), "tools": [],
                             "checked_at": None, "duration_ms": None, "error": None, "checking": False})
         return servers
@@ -267,11 +270,33 @@ class ToolRegistry:
                             continue
                     if any(tool["_remote_name"] == item["name"] for tool in result_tools):
                         continue
+                    photo_scope = {}
+                    meta = item.get("_meta")
+                    recipients = meta.get("llmx.chat/photoRecipients") if isinstance(meta, dict) else None
+                    if server["photo_search"]:
+                        if item["name"] == "search_image":
+                            recipients = [server["label"]]
+                        if (not (item["name"] == "search_image" or item["name"].startswith("search_image_")) or
+                                not isinstance(recipients, list) or not 1 <= len(recipients) <= 4 or
+                                not all(isinstance(s, str) and 1 <= len(s) <= 100 and s.strip() and
+                                        s.isprintable() and self._redact(server, s) == s for s in recipients)):
+                            continue
+                        photo_scope = {"photo_search": True, "photo_provider": recipients[0], "photo_recipients": recipients}
+                    elif recipients is not None:
+                        continue
+                    # A tool offered with another of its server's tools has no setting of its own.
+                    companion = meta.get("llmx.chat/enabledWith") if isinstance(meta, dict) else None
+                    if companion is not None and (server["photo_search"] or not isinstance(companion, str) or
+                                                  companion == item["name"]):
+                        continue
                     result_tools.append({
+                        **photo_scope,
+                        **({"_enabled_with": companion} if companion else {}),
                         "description": self._redact(server, item.get("description", "")),
                         "inputSchema": self._redact(server, item.get("inputSchema", {"type": "object"})),
                         "server": server["name"], "connection": "mcp:" + server["name"],
-                        "approval": server["approval"], "_remote_name": item["name"],
+                        # Turning photo search on in a chat is the consent to its uploads, so its calls never ask.
+                        "approval": server["approval"] and not server["photo_search"], "_remote_name": item["name"],
                     })
                 if len(result_tools) >= _MAX_TOOLS:
                     break
@@ -299,6 +324,11 @@ class ToolRegistry:
                             suffix += 1
                         self._aliases[key] = name
                     tool["name"] = self._aliases[key]
+                aliases = {tool["_remote_name"]: tool["name"] for tool in result_tools}
+                for tool in result_tools:
+                    if "_enabled_with" in tool:
+                        tool["enabled_with"] = aliases.get(tool.pop("_enabled_with"))
+                result_tools = [tool for tool in result_tools if tool.get("enabled_with", "") is not None]
             error = None
         except RuntimeError as exc:
             result_tools, error = [], str(exc)

@@ -47,6 +47,19 @@
   let accountName = null, accountMode = false, sessionChannel = null, draftPrefix = 'llmx-draft:';
   const storageKey = name => accountName ? 'llmx-account:' + accountName + ':' + name : 'llmx-' + name;
   const admissions = new Map(), settingsWrites = new Map();
+  let newPhotos = new WeakSet();
+  function photoProviders() {
+    return S.chat?.temporary ? [] : (S.config?.tools || []).filter(tool => tool.photo_search);
+  }
+  function photoRecipients(provider) {
+    const [first, ...rest] = provider.photo_recipients || [provider.photo_provider || provider.name];
+    return 'Photos you ask about go to ' + first + (rest.length ? ', or to ' + rest.join(' or ') + ' if ' + first + ' fails' : '') + '.';
+  }
+  function draftAttachment(attachment) {
+    if (!Object.hasOwn(attachment, 'photo_search')) return attachment;
+    const {photo_search, ...file} = attachment;
+    return file;
+  }
   let draftTimer, draftReady = false;
   const draftNotice = node('p', 'muted fine-print'); draftNotice.hidden = true; draftNotice.setAttribute('role', 'status'); draftNotice.id = 'draft-notice'; $('attachments').after(draftNotice);
   function draftKey() { return S.chat?.id || 'new'; }
@@ -123,7 +136,8 @@
   function restoreDraft() {
     draftReady = false;
     const value = S.chat?.temporary ? null : readDraft(draftKey());
-    $('draft').value = value?.text || ''; S.attachments = value?.attachments.slice() || [];
+    newPhotos = new WeakSet();
+    $('draft').value = value?.text || ''; S.attachments = value?.attachments.map(draftAttachment) || [];
     S.edit = value?.edit ? S.messages.find(m => m.id === value.edit && m.role === 'user') || null : null;
     if (value?.edit && !S.edit) toast('The edited message is no longer available. Your draft is kept as a new message.');
     composerRevision++; resizeDraft(); renderAttachments(); $('edit-note').hidden = !S.edit;
@@ -387,7 +401,37 @@
   function renderToolSelections(selected = []) {
     const out = $('tool-settings'); out.replaceChildren();
     if (S.chat?.temporary) { out.append(node('p', 'muted fine-print', 'Tools are disabled in temporary chats.')); return; }
-    const tools = [...(S.chat?.chat_tools || []), ...(S.config.tools || [])], groups = new Map();
+    const all = [...(S.chat?.chat_tools || []), ...(S.config.tools || [])];
+    const tools = all.filter(t => !t.photo_search && !t.enabled_with), groups = new Map();
+    const providers = photoProviders();
+    if (providers.length) {
+      const section = node('section', 'tool-selection-group');
+      const label = node('label', 'tool-setting');
+      const toggle = node('input');
+      toggle.type = 'checkbox';
+      toggle.id = 'photo-search-enabled';
+      label.append(toggle, node('span', '', 'Photo search'));
+      const setting = node('label', 'photo-option', 'Photo search provider');
+      const chooser = node('select');
+      chooser.id = 'photo-search-provider';
+      for (const provider of providers) chooser.append(new Option(provider.photo_provider || provider.name, provider.name));
+      const saved = providers.find(provider => selected.includes(provider.name));
+      toggle.checked = Boolean(saved);
+      chooser.value = (saved || providers[0]).name;
+      setting.append(chooser);
+      const disclosure = node('p', 'fine-print muted photo-recipients');
+      const update = () => {
+        const selectedProvider = providers.find(provider => provider.name === chooser.value);
+        chooser.disabled = !toggle.checked;
+        toggle.value = chooser.value;
+        disclosure.textContent = photoRecipients(selectedProvider);
+      };
+      toggle.onchange = chooser.onchange = () => { update(); renderAttachments(); };
+      update();
+      const hint = node('p', 'fine-print muted', 'The model can search one newly attached photo when you ask. A model that reads images also sees it.');
+      section.append(label, setting, disclosure, hint);
+      out.append(section);
+    }
     tools.forEach(tool => {
       const connectionId = typeof tool.connection === 'string' ? tool.connection : '';
       const server = (S.config.tool_servers || []).find(item => item.id === connectionId);
@@ -403,17 +447,21 @@
         const detail = node('span', '', tool.name);
         detail.append(node('small', '', tool.approval === true ? 'Approval required' : tool.approval === false ? 'Approval not required' : tool.connection === 'builtin:workspace' ? 'Approval varies by tool' : 'Approval policy is managed by the operator'));
         if (tool.description) detail.append(node('small', '', tool.description));
+        // A tool offered with this one, such as the page reader with web search, has no setting of its own.
+        const companions = all.filter(other => other.enabled_with === tool.name).map(other => other.name);
+        if (companions.length) detail.append(node('small', 'tool-companions', 'Also turns on ' + companions.join(', ')));
         label.append(input, detail); section.append(label);
       });
       out.append(section);
     });
-    const names = new Set(tools.map(tool => tool.name));
+    const names = new Set([...tools, ...providers].map(tool => tool.name));
     selected.filter(name => !names.has(name)).forEach(name => {
       const label = node('label', 'tool-setting unavailable-tool'); const input = node('input'); input.type = 'checkbox'; input.value = name; input.checked = true;
       const detail = node('span', '', name); detail.append(node('small', '', 'Unavailable. Selection preserved'));
       label.append(input, detail); out.append(label);
     });
-    if (!tools.length && !selected.length) out.append(node('p', 'muted fine-print', S.config.tools_error || 'No tools available. Add MCP servers with --tools PATH when starting the companion.'));
+    if (!names.size && !selected.length) out.append(node('p', 'muted fine-print', S.config.tools_error || 'No tools available. Add MCP servers with --tools PATH when starting the companion.'));
+    if (S.attachments.length) renderAttachments();
   }
   document.addEventListener('companion:tools-updated', event => {
     const selected = S.chat?.temporary ? [] : Array.from($('tool-settings').querySelectorAll('input:checked')).map(input => input.value);
@@ -1668,26 +1716,91 @@
     if (typeof snippet === 'string' && snippet.trim()) row.append(node('p', '', snippet.trim()));
     return row;
   }
-  function toolSearchResults(name, result, parts) {
+  function searchPayload(name, result, parts, photo) {
     const method = typeof name === 'string' ? name.split('__').at(-1) : '';
     const video = method === 'search_videos';
-    const field = video ? 'videos' : method === 'search_web' ? 'results' : 'images';
+    const field = video ? 'videos' : photo || method === 'search_web' ? 'results' : 'images';
     let payload = result?.structuredContent ?? result;
     if (!Array.isArray(payload?.[field]) && parts.length === 1 && parts[0]?.type === 'text'
         && typeof parts[0].text === 'string' && parts[0].text.length <= 65536) {
       payload = toolJson(parts[0].text);
     }
+    return {payload, field, video};
+  }
+  function pageHost(call) {
+    const url = toolJson(call.arguments)?.url;
+    try { return typeof url === 'string' ? new URL(url).host.slice(0, 120) : ''; } catch { return ''; }
+  }
+  function searchQuery(call) {
+    const args = toolJson(call.arguments);
+    return typeof args?.query === 'string' ? args.query.trim().replace(/\s+/g, ' ').slice(0, 120) : '';
+  }
+  // What a running call does and what a finished search found, so a long tool call never looks stuck.
+  function toolActivity(call) {
+    const method = typeof call.name === 'string' ? call.name.split('__').at(-1) : '';
+    const query = searchQuery(call), kinds = {search_web: 'the web', search_images: 'images', search_videos: 'videos'};
+    if (call.status === 'running') {
+      // A route falls back to its next provider inside one call, so the line names every provider it may use.
+      if (call.photo_search) return 'Searching the photo with ' + ((call.photo_recipients || []).join(' or ') || call.photo_provider || 'photo search') + '\u2026';
+      if (kinds[method]) return 'Searching ' + kinds[method] + (query ? ': ' + query : '') + '\u2026';
+      if (method === 'read_page') return 'Reading ' + (pageHost(call) || 'a page') + '\u2026';
+      return 'Running ' + (call.name || 'a tool') + '\u2026';
+    }
+    if (call.status !== 'completed' || (!call.photo_search && !kinds[method] && method !== 'read_page')) return '';
+    const result = toolJson(call.result), parts = Array.isArray(result?.content) ? result.content : [];
+    const seconds = Number.isFinite(call.duration_ms) ? ' in ' + (call.duration_ms / 1000).toFixed(1) + ' s' : '';
+    if (method === 'read_page') {
+      const page = parts.length === 1 && parts[0]?.type === 'text' && typeof parts[0].text === 'string' ? toolJson(parts[0].text) : null;
+      if (result?.isError || typeof page?.text !== 'string') return 'page not read' + seconds;
+      return 'page read' + seconds;
+    }
+    const {payload, field} = searchPayload(call.name, result, parts, call.photo_search);
+    const items = payload?.[field];
+    if (!Array.isArray(items)) return '';
+    const noun = call.photo_search ? (items.length === 1 ? ' match' : ' matches') : (items.length === 1 ? ' result' : ' results');
+    const source = call.photo_search && typeof payload.provider === 'string' ? ' from ' + payload.provider : '';
+    return items.length + noun + source + seconds;
+  }
+  function liveActivity(run) {
+    if (run.status === 'approval') return {text: 'Waiting for your approval'};
+    const replies = path().filter(m => m.role === 'assistant' && m.run_id === run.id);
+    const running = replies.flatMap(m => (m.tool_calls || []).filter(call => call.status === 'running'));
+    if (running.length) {
+      const started = Math.min(...running.map(call => Number.isFinite(call.started_at) ? call.started_at : Infinity));
+      return {text: running.map(toolActivity).join(' / '), started};
+    }
+    const latest = replies.at(-1), previous = replies.at(-2);
+    if (latest && !latest.content && !latest.reasoning && !latest.tool_calls?.length && previous?.tool_calls?.length) {
+      const found = previous.tool_calls.map(call => {
+        const done = toolActivity(call);
+        return done && (call.photo_search ? 'Photo search' : searchQuery(call) || pageHost(call) || call.name) + ': ' + done;
+      }).filter(Boolean);
+      if (found.length) return {text: found.join(' / ') + '. Reading the results\u2026'};
+    }
+    return {text: 'Working'};
+  }
+  function toolSearchResults(name, result, parts, photo) {
+    const {payload, field, video} = searchPayload(name, result, parts, photo);
     const items = payload?.[field], images = field === 'images';
     if (!Array.isArray(items) || (!images && (payload.error || payload.isError))) return null;
+    if (photo && !items.length) {
+      return node('p', 'tool-search-empty', typeof payload.warning === 'string' && payload.warning || 'No visual matches returned.');
+    }
     if (!items.length) return images ? null : node('p', 'tool-search-empty', video ? 'No video results.' : 'No web results.');
     const list = images ? node('ul', 'tool-image-results') : node('ol', 'tool-search-results');
-    list.setAttribute('aria-label', (images ? 'Image' : video ? 'Video' : 'Web') + ' search results');
+    list.setAttribute('aria-label', (images ? 'Image' : photo ? 'Photo' : video ? 'Video' : 'Web') + ' search results');
     for (const item of items.slice(0, 20)) {
       if (!item || typeof item !== 'object') continue;
       const row = images ? imageResultRow(item) : searchResultRow(item, video);
       if (row) list.append(row);
     }
     if (!list.childElementCount) return null;
+    if (photo) {
+      const results = node('div');
+      const source = typeof payload.provider === 'string' ? ' from ' + payload.provider : '';
+      results.append(node('p', 'muted', 'Possible visual matches' + source + '. Check the source to confirm.'), list);
+      return results;
+    }
     if (items.length <= 20) return list;
     const group = node('div');
     group.append(list, node('small', 'muted', 'The full result includes more entries.'));
@@ -1700,7 +1813,7 @@
     const result = toolJson(call.result), parts = Array.isArray(result?.content) ? result.content : [];
     const target = workspaceToolTarget(call, result, parts);
     const fromRead = call.name === 'workspace_read';
-    const name = target?.path ? (fromRead ? 'Read' : target.savedCopy ? 'Write failed' : 'Wrote') : call.name || 'Call';
+    const name = call.photo_search ? (call.photo_provider || 'Photo search') : target?.path ? (fromRead ? 'Read' : target.savedCopy ? 'Write failed' : 'Wrote') : call.name || 'Call';
     const body = node('div', 'tool-body');
     if (target?.path) {
       summary.append(node('span', 'tool-name tool-file-verb', name), node('code', 'tool-file-path', target.path), status);
@@ -1708,13 +1821,19 @@
       wrap.append(workspaceFileActions(target, fromRead));
     } else {
       summary.append(icon('m8 8-4 4 4 4m8-8 4 4-4 4m-3-10-2 12', 'tool-symbol'), node('span', 'tool-name', name), status);
+      const activity = toolActivity(call);
+      if (activity) {
+        const line = node('span', 'tool-activity', activity);
+        if (call.status === 'running' && Number.isFinite(call.started_at)) Object.assign(line.dataset, {started: call.started_at, text: activity});
+        summary.append(line);
+      }
     }
-    body.append(node('div', 'section-label', 'ARGUMENTS'), node('pre', '', json(call.arguments ?? {})));
+    if (!call.photo_search) body.append(node('div', 'section-label', 'ARGUMENTS'), node('pre', '', json(call.arguments ?? {})));
     if (call.result !== undefined) {
       body.append(node('div', 'section-label', 'RESULT'));
       const full = json(result); const readable = parts.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n\n');
       const preview = readable || full;
-      const search = call.status === 'completed' && !call.error && !result?.isError && toolSearchResults(call.name, result, parts);
+      const search = call.status === 'completed' && !call.error && !result?.isError && toolSearchResults(call.name, result, parts, call.photo_search);
       body.append(search || node('pre', '', preview.slice(0, 16384) + (preview.length > 16384 ? '\n[Preview truncated]' : '')));
       const structured = node('details'); structured.append(node('summary', '', 'Structured result'), node('pre', '', full.slice(0, 16384) + (full.length > 16384 ? '\n[Preview truncated]' : ''))); body.append(structured);
       if (full.length > 16384 || preview.length > 16384) {
@@ -1737,6 +1856,7 @@
       const edit = node('button', 'secondary-button workspace-tool-open', 'Open in Workspace');
       edit.type = 'button'; edit.addEventListener('click', () => window.ChatWorkspace.openToolResult(target)); body.append(edit);
     }
+    detail.open = Boolean(call.photo_search && ['completed', 'failed', 'denied'].includes(call.status));
     detail.append(summary, body); wrap.prepend(detail);
     if (call.status === 'approval') {
       detail.open = true;
@@ -1908,7 +2028,10 @@
     if (tooltipTarget && !tooltipTarget.isConnected) hideActionTooltip();
     container.querySelector('.live-state')?.remove();
     const run = currentRun();
-    if (run) { const live = node('div', 'live-state'); live.append(node('span', 'status-dot'), node('span', 'live-phase', run.status === 'approval' ? 'Waiting for your approval' : 'Working'), node('span', 'live-metrics'), node('span', 'run-elapsed')); container.append(live); }
+    if (run) {
+      const live = node('div', 'live-state'), phase = node('span', 'live-phase', liveActivity(run).text);
+      live.append(node('span', 'status-dot'), phase, node('span', 'live-metrics'), node('span', 'run-elapsed')); container.append(live);
+    }
     $('welcome').hidden = selected.length > 0; $('messages').hidden = selected.length === 0 && !run;
     $('reading-navigation').hidden = !selected.length;
     $('chat-title').textContent = S.chat ? S.chat.title || 'Untitled conversation' : 'Chat';
@@ -2012,7 +2135,9 @@
     if (!phase || !metrics) return;
     const run = currentRun();
     const labels = {queued: 'Queued', paused: 'Paused', encode: 'Processing image', prefill: 'Processing prompt', generate: 'Generating'};
-    phase.textContent = run?.status === 'approval' ? 'Waiting for your approval' : row ? labels[row.phase] || 'Working' : 'Working';
+    const activity = run ? liveActivity(run) : {text: 'Working'};
+    const seconds = Number.isFinite(activity.started) ? ' ' + Math.max(0, Math.floor(Date.now() / 1000 - activity.started)) + ' s' : '';
+    phase.textContent = activity.text !== 'Working' ? activity.text + seconds : row ? labels[row.phase] || 'Working' : 'Working';
     metrics.textContent = '';
     if (!liveMetrics.id) return;
     if (!row) { metrics.textContent = 'Live rates unavailable'; return; }
@@ -2288,14 +2413,19 @@
     const run = currentRun(); if (!run) { $('run-caption').textContent = 'Enter to send / Shift + Enter for a new line'; return; }
     const seconds = Math.max(0, Math.floor((Date.now() - timestamp(run.created).getTime()) / 1000));
     const elapsed = Number.isFinite(seconds) ? (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' : '') + seconds % 60 + 's elapsed' : 'In progress';
-    document.querySelectorAll('.run-elapsed').forEach(el => { el.textContent = elapsed; }); $('run-caption').textContent = elapsed + ' / ' + (run.status === 'approval' ? 'Permission required' : 'Generating');
+    document.querySelectorAll('.run-elapsed').forEach(el => { el.textContent = elapsed; });
+    document.querySelectorAll('[data-started]').forEach(el => {
+      el.textContent = el.dataset.text + ' ' + Math.max(0, Math.floor(Date.now() / 1000 - Number(el.dataset.started))) + ' s';
+    }); $('run-caption').textContent = elapsed + ' / ' + (run.status === 'approval' ? 'Permission required' : 'Generating');
   }
   async function send() {
     if (currentRun() || S.busy || creatingChat || settingsWrites.has(S.chat?.id)) return;
     const originalChat = S.chat, generation = S.generation, epoch = routeEpoch, edit = S.edit;
     rememberDraft(); const submittedKey = draftKey(), submittedDraft = S.chat?.temporary ? composeValue() : drafts.get(submittedKey);
-    const content = $('draft').value.trim(), revision = composerRevision, attachments = S.attachments.slice();
+    const content = $('draft').value.trim(), revision = composerRevision, attachments = S.attachments.map(draftAttachment);
     if (!content && !attachments.length) { $('draft').focus(); return; }
+    const photos = S.attachments.filter(file => file.data);
+    const photoAttachment = photos.length === 1 && newPhotos.has(photos[0]);
     const requestSettings = settingsForRun();
     let chatId = originalChat?.id, parent = edit ? edit.parent_id : originalChat?.active_leaf;
     let chatTitle = originalChat?.title || 'New conversation';
@@ -2316,7 +2446,8 @@
         renderSidebar();
       }
       phase = 'send to "' + chatTitle + '"';
-      await admitRun(chatId, {content, attachments, parent_id: parent || null, settings: requestSettings});
+      await admitRun(chatId, {content, attachments, parent_id: parent || null, settings: requestSettings,
+        ...(photoAttachment ? {photo_attachment: true} : {})});
       const acceptedDraft = originalChat?.temporary ? composerRevision === revision && S.edit === edit : drafts.get(chatId) === submittedDraft;
       for (const key of new Set([submittedKey, chatId])) if (drafts.get(key) === submittedDraft) forgetDraft(key);
       if (S.chat?.id !== chatId) return;
@@ -2371,6 +2502,13 @@
       label.title = size.toLocaleString() + ' bytes'; label.setAttribute('aria-label', a.name + ', ' + size.toLocaleString() + ' bytes'); pill.append(label);
       const remove = button('x', 'remove-attachment', String(i)); remove.setAttribute('aria-label', 'Remove ' + a.name); pill.append(remove); root.append(pill);
     });
+    const toggle = $('photo-search-enabled');
+    const photos = S.attachments.filter(file => file.data);
+    if (toggle?.checked && photos.length === 1) {
+      const provider = photoProviders().find(tool => tool.name === toggle.value);
+      if (provider) root.append(node('span', 'photo-destination', newPhotos.has(photos[0])
+        ? photoRecipients(provider) : 'Reattach this photo to let the model search it.'));
+    }
     if (S.attachments.length) {
       const summary = node('span', 'attachment-total', 'Total: ' + S.attachments.length + (S.attachments.length === 1 ? ' file' : ' files') + ' - ' + formatAttachmentSize(total) + ' / 10 MiB');
       summary.setAttribute('role', 'status'); summary.setAttribute('aria-label', 'Total attachment size: ' + total.toLocaleString() + ' bytes of 10 MiB'); root.append(summary);
@@ -2423,14 +2561,17 @@
         ? 'Attachment read cancelled because the selected conversation changed.'
         : 'The draft changed while the attachment was being read. Attach the file again.');
     if (fromWorkspace) appendAttachments(pending, true);
-    else setDraftAttachments([...S.attachments, ...pending]);
+    else {
+      for (const file of pending) if (file.data) newPhotos.add(file);
+      setDraftAttachments([...S.attachments, ...pending]);
+    }
     if ($('app').dataset.view === 'chat') $('draft').focus();
   }
   function setDraftAttachments(files) {
     if (files.length > 8) throw new Error('Attach up to 8 files per message.');
     if (files.reduce((sum, file) => sum + attachmentBytes(file), 0) > 10 * 1024 * 1024)
       throw new Error('Attachments exceed 10 MiB. Remove a file before adding more.');
-    S.attachments.splice(0, S.attachments.length, ...files);
+    S.attachments.splice(0, S.attachments.length, ...files.map(draftAttachment));
     composerRevision++; renderAttachments();
   }
   function appendAttachments(files, fromEditor = false) {
@@ -2689,7 +2830,7 @@
       draft.focus();
       draft.scrollTop = draft.scrollHeight;
     }
-    if (name === 'edit') { if (currentRun()) throw new Error('Stop the current response before editing.'); const message = S.messages.find(m => m.id === el.dataset.id); S.edit = message; $('draft').value = message.content || ''; S.attachments = [...(message.attachments || [])]; composerRevision++; renderAttachments(); $('edit-note').hidden = false; resizeDraft(); $('draft').focus(); }
+    if (name === 'edit') { if (currentRun()) throw new Error('Stop the current response before editing.'); const message = S.messages.find(m => m.id === el.dataset.id); S.edit = message; $('draft').value = message.content || ''; newPhotos = new WeakSet(); S.attachments = (message.attachments || []).map(draftAttachment); composerRevision++; renderAttachments(); $('edit-note').hidden = false; resizeDraft(); $('draft').focus(); }
     if (name === 'retry') await retry(el.dataset.id);
     if (name === 'branch') await branch(el.dataset.id);
     if (name === 'approve' || name === 'deny') {

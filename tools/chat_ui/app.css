@@ -1310,6 +1310,8 @@ kbd {
   transform:rotate(45deg)
 }
 .tool-symbol { width:15px; height:15px; flex:none; color:var(--muted) }
+.tool-call summary:has(.tool-activity) { flex-wrap:wrap }
+.tool-call summary .tool-activity { flex-basis:100%; padding-inline-start:28px; color:var(--muted); font-size:11px; overflow-wrap:anywhere }
 .tool-call summary .tool-name {
   font:12px ui-monospace,Consolas,monospace;
   min-width:0;
@@ -1507,6 +1509,18 @@ button.attachment-pill:hover { border-color:var(--muted) }
   color:var(--muted)
 }
 .attachment-picture { padding:0; border-radius:8px; max-width:100% }
+.photo-destination {
+  flex-basis:100%;
+  color:var(--muted);
+  font-size:11px;
+  overflow-wrap:anywhere
+}
+.photo-option { display:flex; max-width:100%; flex-wrap:wrap; align-items:center; gap:4px 8px }
+.photo-option select {
+  min-width:0; max-width:100%; min-height:30px; border:1px solid var(--border); border-radius:5px; background:var(--panel);
+  color:var(--text); font:inherit; padding:2px 6px
+}
+.photo-recipients { overflow-wrap:anywhere }
 .attachment-pill .draft-attachment-open {
   min-width:0; min-height:28px; text-align:start;
   overflow-wrap:anywhere; color:var(--text)

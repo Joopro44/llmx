@@ -35,14 +35,19 @@ class StepGate(threading.Event):
 class BrowserUpstream(FakeUpstream):
     models = [{"id": "qwen3-local", "context_length": 8192}]
     thinking = False
+    sees_images = True
 
     def do_POST(self):
         if self.path == "/v1/tokenize":
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             refused = any("Reject image test" in str(m.get("content")) for m in payload.get("messages", []))
+            # A server without --mmproj refuses images with llmx serve's own text.
+            text_only = not type(self).sees_images and "image_url" in str(payload)
             effort = payload.get("reasoning_effort")
             tokens = [1, {"low": 2, "medium": 3}.get(effort, 4)] if type(self).thinking else [1]
-            data = json.dumps({"error": {"message": "can only concatenate str (not list) to str"}} if refused else {"tokens": tokens, "count": len(tokens)}).encode()
+            error = "this server reads no images; start it with --mmproj" if text_only else "can only concatenate str (not list) to str"
+            refused = refused or text_only
+            data = json.dumps({"error": {"message": error}} if refused else {"tokens": tokens, "count": len(tokens)}).encode()
             if payload.get("messages", [{}])[0].get("content") == "Keep answers concise.":
                 original = any(m.get("role") == "tool" for m in payload["messages"])
                 count = 800 if original else 300 if "Reviewed context" in str(payload["messages"]) else 200
@@ -135,23 +140,23 @@ class BrowserTests(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import sys, time\n"
                 "print('fake browser started', file=sys.stderr, flush=True)\n"
-                "time.sleep(2.5)\n",
+                "time.sleep(6)\n",
                 encoding="utf-8",
             )
             fake_chrome.chmod(0o755)
             result = subprocess.run(
                 [node, str(Path(__file__).with_name("browser_check.mjs")),
                  "http://127.0.0.1:1", str(fake_chrome), str(root / "profile"),
-                 str(root / "artifacts"), "--startup-timeout-ms=150"],
-                capture_output=True, text=True, timeout=8,
+                 str(root / "artifacts"), "--startup-timeout-ms=1500"],
+                capture_output=True, text=True, timeout=15,
             )
         self.assertNotEqual(result.returncode, 0)
         timeout = re.search(
-            r"Chrome did not open DevTools within (\d+) ms \(limit 150 ms\)",
+            r"Chrome did not open DevTools within (\d+) ms \(limit 1500 ms\)",
             result.stderr,
         )
         self.assertIsNotNone(timeout, result.stderr)
-        self.assertGreaterEqual(int(timeout.group(1)), 150)
+        self.assertGreaterEqual(int(timeout.group(1)), 1500)
         self.assertIn("Chrome process:", result.stderr)
         self.assertIn("still running", result.stderr)
         self.assertIn("fake browser started", result.stderr)
@@ -335,6 +340,57 @@ class BrowserTests(unittest.TestCase):
                      text_event(survey + "A tide window opens again at dusk.")]
             self.run_focused_browser(node, chrome, root, "message-find", ("--message-find-only",), [reply],
                                      node_options=("--require", str(delay_page_list)))
+
+    def test_attachment_photo_search(self):
+        class PhotoTools(FakeTools):
+            def list_tools(self, discover=True):
+                # The connection asks for approval; turning photo search on in the chat is the consent all the same.
+                tools = [dict(name="photos__search_image_" + method, photo_search=True, photo_provider=recipients[0],
+                              photo_recipients=recipients, approval=True, server="photos", description="Find similar",
+                              inputSchema={"type": "object"})
+                         for method, recipients in (("lens", ["Google Lens", "Yandex Images"]), ("yandex", ["Yandex Images"]))]
+                tools.append(dict(name="web__search_web", approval=False, server="web",
+                                  description="Search the web", inputSchema={"type": "object"}))
+                # The page reader comes with web search and has no setting of its own.
+                tools.append(dict(name="web__read_page", approval=False, server="web", enabled_with="web__search_web",
+                                  description="Read a page", inputSchema={"type": "object"}))
+                return tools
+
+            def call_tool(self, name, arguments, cancel_event=None):
+                super().call_tool(name, arguments, cancel_event)
+                # Long enough for the page to show what runs and for how long.
+                time.sleep(2.5)
+                if name == "web__search_web":
+                    result = {"query": arguments["query"], "count": 2, "results": [
+                        {"title": "Chair maker", "url": "https://maker.test/chair"}, {"title": "Shop", "url": "https://shop.test/chair"}]}
+                elif name == "web__read_page":
+                    result = {"url": arguments["url"], "title": "Chair maker", "text": "Oak chair, 120 EUR.", "truncated": False}
+                elif name.endswith("_lens"):
+                    result = {"provider": "Google Lens",
+                              "results": [{"title": "Visual candidate", "url": "https://candidate.test/sign"}]}
+                else:
+                    result = {"warning": "Yandex Images - No visual matches returned.", "results": []}
+                return {"content": [{"type": "text", "text": json.dumps(result)}]}
+
+        node, chrome = self.browser_executables()
+        provider = PhotoTools()
+        BrowserUpstream.sees_images = False
+        self.addCleanup(setattr, BrowserUpstream, "sees_images", True)
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_focused_browser(node, chrome, Path(directory), "photo-search", ("--photo-search-only",),
+                                     [[tool_event(name="search_image", arguments="{}")],
+                                      [tool_event(name="web__search_web", arguments='{"query":"chair source"}')],
+                                      [tool_event(name="web__read_page", arguments='{"url":"https://maker.test/chair"}')],
+                                      [text_event("Photo and web lookup finished.")],
+                                      [tool_event(name="search_image", arguments="{}")], [text_event("Yandex attempted.")],
+                                      [text_event("No photo search requested.")],
+                                      [text_event("Retry finished.")], [text_event("Edit kept the photo local.")],
+                                      [text_event("Restored file stayed local.")]], tools=provider)
+        self.assertEqual([name for name, _ in provider.calls],
+                         ["photos__search_image_lens", "web__search_web", "web__read_page", "photos__search_image_yandex"])
+        self.assertTrue(all(call["image"].startswith("data:image/png;base64,")
+                            for name, call in provider.calls if name.startswith("photos__")))
+        self.assertNotIn("base64", str(BrowserUpstream.requests))
 
     def test_image_search_tool_results(self):
         node, chrome = self.browser_executables()

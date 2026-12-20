@@ -214,16 +214,12 @@ a shared machine to keep browser-local storage private.
 
 ### In containers
 
-To connect Chat to a server you already run, start the published `ghcr.io/mxxm-t/llmx:chat-X.Y.Z` image. [Container commands](../../docs/RELEASE.md#the-images).
+To connect Chat to a server you already run, start the published `ghcr.io/mxxm-t/llmx:X.Y.Z-chat` image. [Container commands](../../docs/RELEASE.md#the-images).
 
-The [private owner stack](../../docker/owner/README.md) starts Chat, Monitor, inference and Search with one Linux command. It generates separate credentials and publishes only a loopback HTTPS gateway. The browser needs to trust the local certificate.
-
-On Linux, [docker/compose.yaml](../../docker/compose.yaml) runs `llmx serve` from the release image beside this companion, built from this directory and the monitor's `tools/health_dashboard` on `python:3.12-slim` ([README](../../README.md#server-and-chat-companion-in-containers) gives the commands).
-Both containers use the host's network and listen on `127.0.0.1` alone, so the companion keeps its loopback rules and needs no password, and the server is reachable from this machine only.
-One file, `docker/api-key`, holds a single key: the server reads it as its key file and the companion sends it upstream.
-The data directory is the volume `chat-data` at `/data`, and the PDF reader that Settings installs goes to the volume `pdf-reader`, so both survive a rebuild.
-Workspace commands need a sandbox image and Docker access, which the file does not give the companion.
-For access from another machine, forward the port over SSH, or use the HTTPS deployment above, which the file does not set up.
+On Linux, `bash up.sh MODEL.gguf [rocm:0]` beside the downloaded `docker/compose.yaml` deploys this companion with `llmx serve`, web, image and video search and an HTTPS gateway on `127.0.0.1:8443`, each with its own generated key ([Deploy](../../docker/README.md)).
+Chat runs from the published `chat` image, which holds this directory, the monitor's `tools/health_dashboard` and the search tools, or with `up.sh --build` from a checkout as the release image's `chat` target; it signs in with the owner password or `--accounts`, and reaches the server and the search tools on internal networks.
+The data directory is the volume `chat-data` at `/data`, and the PDF reader that Settings installs goes to the volume `pdf-reader`, so both survive an upgrade.
+Workspace commands need a sandbox image and Docker access, which the deployment does not give the companion.
 
 ## Optional PDF text reader
 
@@ -614,6 +610,36 @@ calls. This is a conversation-history option, not anonymous inference: the model
 server can retain logs or caches, and manually copying or exporting a conversation
 creates a separate copy. Workspace files remain independent of chat mode.
 
+## Photo search
+
+In a saved chat, open **Chat settings**, enable **Photo search** and choose a provider.
+Attach one new JPEG or PNG up to 8 MiB and ask a question such as "Where can I buy a chair like this?"
+The model decides whether to search: it can search by the photo, then search the web for what the results name, and answer.
+
+The settings and the attachment show who can receive the photo.
+The bundled service offers **Google Lens, or Yandex Images if Google Lens fails**, selected initially, and **Yandex Images** alone.
+Turning photo search on is the consent to send each new photo of the chat to the providers its choice names, so a photo search asks nothing more.
+A model that cannot read images is told to call `search_image` for each new photo, so it may upload each one.
+While a search runs, the reply's status line and the tool call say what runs, such as "Searching the photo with Google Lens or Yandex Images", naming every provider of the route since it may fall back inside the call, and count its seconds; a finished search shows how many matches or results it found and how long it took.
+Retrying, editing or restoring a draft cannot send an old attachment again.
+Attach a fresh file to search again.
+
+The file stays in the saved chat.
+Before each reply in a chat that holds a searched photo, Chat asks the server's `/v1/tokenize` to count one small image, which a server started without `--mmproj` refuses.
+A model that reads images gets the photo itself and can still call photo search for exact matches and sellers.
+A text-only model gets, in place of the photo, a note that it cannot see it, should call photo search and should treat the results as the evidence about the item.
+The photo is never part of a tool call's arguments or the saved activity, only of the message it was attached to.
+The bundled service strips JPEG application segments and comments or PNG metadata before uploading.
+Visible details remain.
+Custom services may forward the original file.
+Open candidate links to verify the result.
+
+The operator must enable the dedicated photo service on a trusted network and grant the account access.
+Its MCP connection sets `"photo_search": true`.
+The bundled service advertises each choice with its recipients, in the order it tries them, in `_meta["llmx.chat/photoRecipients"]` for `search_image_lens` and `search_image_yandex`, and Chat refuses a choice that names none or more than four.
+A custom service can expose `search_image` under its configured label.
+Photo search tools run without a prompt whatever the connection's `approval`.
+
 ## Tools
 
 The operator can attach MCP servers over HTTP. Create a private JSON file:
@@ -647,6 +673,9 @@ server.run(transport="streamable-http")
 
 The tool's search URL must be reachable from that process. The example
 configuration above connects Chat to the adapter on the same host.
+The [deployment](../../docker/README.md) runs a standard-library adapter, [`docker/deploy/search.py`](../../docker/deploy/search.py), with the tools `search_web`, `search_images` and `search_videos` over SearXNG, and connects Chat to it.
+It also offers `read_page`, which reads one page in a browser of the deployment, and marks it in `_meta["llmx.chat/enabledWith"]` as offered with `search_web`.
+Settings then shows no checkbox for it and names it under web search, and a conversation with web search on offers both; the status line names the site while a page is read.
 
 Pass the JSON configuration file as `--tools PATH`. Optional `headers` supply server credentials. They
 are never included in the browser's configuration response. Settings groups tools
