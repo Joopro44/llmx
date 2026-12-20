@@ -1504,6 +1504,92 @@ __device__ void f32_tile(const TileCall& c, const float* X, TileMix mx = {}) {
     }
 }
 
+// BF16 weights' wide prompt tile, 128 outputs by 64 rows on 256 threads: a thread 8 outputs by 4 rows, the same staged k order and F32 fma chain in k order as f32_tile's BF16 build, with each weight tile read reused over twice the rows of the 64-output tile.
+__device__ void f32_tile_bf16_wide(const TileCall& c, const float* X) {
+    constexpr int OUTS = 128, ROWS = kTileRows, K = 16;
+    __shared__ __attribute__((aligned(16))) float wq[2][K][OUTS];
+    __shared__ __attribute__((aligned(16))) float xw[2][K][ROWS];
+    const int t = threadIdx.x, tr = t / 16, tc = t % 16;
+    const int rw = t / 2, segw = t % 2, rx = t / 4, segx = t % 4;
+    const unsigned long long nout = c.nout[0], nrows = c.nrows, nin = c.nin;
+    const unsigned long long kbeg = (unsigned long long)blockIdx.z * c.kper * 32, kend = kbeg + c.kper * 32ull < nin ? kbeg + c.kper * 32ull : nin;
+    const unsigned long long o0 = (unsigned long long)blockIdx.x * OUTS, b0 = (unsigned long long)blockIdx.y * ROWS;
+    const bool wok = o0 + rw < nout, xok = b0 + rx < nrows;
+    const unsigned short* brow = (const unsigned short*)c.w[0] + (wok ? o0 + rw : 0) * nin + 8 * segw;
+    const float* xrow = X + (xok ? b0 + rx : 0) * nin + 4 * segx;
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    uint2 wv0, wv1;
+    float4 xv;
+    const auto widen = [](uint2 h) { return make_float4(__uint_as_float(h.x << 16), __uint_as_float(h.x & 0xffff0000u), __uint_as_float(h.y << 16), __uint_as_float(h.y & 0xffff0000u)); };
+    const auto load = [&](unsigned long long k) {
+        wv0 = *(const uint2*)(brow + k);
+        wv1 = *(const uint2*)(brow + k + 4);
+        xv = *(const float4*)(xrow + k);
+    };
+    const auto store = [&](int s) {
+        const float4 w0 = wok ? widen(wv0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 w1 = wok ? widen(wv1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        float* wd = &wq[s][8 * segw][rw];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wd[i * OUTS] = wv[i];
+        const float xv_[4] = {xok ? xv.x : 0.0f, xok ? xv.y : 0.0f, xok ? xv.z : 0.0f, xok ? xv.w : 0.0f};
+        float* xd = &xw[s][4 * segx][rx];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) xd[i * ROWS] = xv_[i];
+    };
+    load(kbeg);
+    store(0);
+    __syncthreads();
+    int s = 0;
+    for (unsigned long long k = kbeg; k < kend; k += K, s ^= 1) {
+        const bool more = k + K < kend;
+        if (more) load(k + K);
+#pragma unroll 4
+        for (int w = 0; w < K; ++w) {
+            const float4 a0 = *(const float4*)&wq[s][w][tr * 8], a1 = *(const float4*)&wq[s][w][tr * 8 + 4];
+            const float4 x = *(const float4*)&xw[s][w][tc * 4];
+            const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float xv_[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], xv_[j], acc[i][j]);
+        }
+        if (more) store(s ^ 1);
+        __syncthreads();
+    }
+    const unsigned pi = tile_proj(c, blockIdx.x);
+    unsigned long long before = 0;
+    for (unsigned p = 0; p < pi; ++p) before += c.nout[p];
+    float* const base = c.parts > 1 ? c.partials + c.parts * nrows * before + blockIdx.z * nrows * nout : c.y[pi];
+    const unsigned long long o = o0 + tr * 8;
+    const bool add = c.parts <= 1 && c.add;
+    for (int j = 0; j < 4; ++j) {
+        const unsigned long long b = b0 + tc * 4 + j;
+        if (b >= nrows) continue;
+        float* y = base + b * nout + o;
+        if (o + 8 <= nout && nout % 4 == 0 && ((unsigned long long)y & 15) == 0) {
+            float4 v0 = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            float4 v1 = make_float4(acc[4][j], acc[5][j], acc[6][j], acc[7][j]);
+            if (add) {
+                const float4 u0 = *(const float4*)y, u1 = *(const float4*)(y + 4);
+                v0 = make_float4(u0.x + v0.x, u0.y + v0.y, u0.z + v0.z, u0.w + v0.w);
+                v1 = make_float4(u1.x + v1.x, u1.y + v1.y, u1.z + v1.z, u1.w + v1.w);
+            }
+            *(float4*)y = v0;
+            *(float4*)(y + 4) = v1;
+        } else {
+            for (int i = 0; i < 8; ++i)
+                if (o + i < nout) y[i] = add ? y[i] + acc[i][j] : acc[i][j];
+        }
+    }
+}
+
 #if GPU_FLOAT_MMA
 // f32_to_bf16 of src/core/bf16.hpp: nearest even, a NaN kept quiet.
 __device__ __forceinline__ unsigned bf16_bits(float v) {
@@ -8023,4 +8109,4 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_q4_k_routed_tile16_m
     else q4k_mat<true, 1>(c, q, dx, tg);
 }
 #endif
-extern "C" __global__ void __launch_bounds__(kThreads) llmx_bf16_tile_wide(LLMX_GRID_CONST TileCall c, const float* X LLMX_SEEN) { f32_tile<false, true>(c, X); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_bf16_tile_wide(LLMX_GRID_CONST TileCall c, const float* X LLMX_SEEN) { f32_tile_bf16_wide(c, X); }

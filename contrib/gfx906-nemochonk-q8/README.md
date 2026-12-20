@@ -335,6 +335,16 @@ with the row indexer at 16.7% and sparse int8 attention at 14.5%. Greedy
 outputs match the old build at depth 0 (distinct prompts) and depth 4k (shared
 prefix), and p4/p8 prefix reuse is unchanged (`cache_n` 66048 at depth 64k).
 
+The exact default path keeps BF16 weights widened to F32 with F32 fma chains
+(`llmx_matmul_rows_staged_bf16`); `--numerics relaxed` instead takes the BF16
+wide prompt tile (`llmx_bf16_tile_wide`), now 128 outputs by 64 rows on 256
+threads (a thread 8 outputs by 4 rows), still F32 sums in k order. Measured
+with the same model and `KV_HOST=1`: `bench -p 512` 945 tok/s and `-p 4096`
+797 tok/s at `UBATCH=512` (890 at `UBATCH=2048`), against 863/729 before the
+128-output tile and 600/540 exact; at 64k `pp4096` p4 is 564 tok/s (28.9 s)
+against exact 414 tok/s (40.1 s). Greedy outputs at depth 0 and 4k match the
+previous relaxed build; the default exact path is unchanged.
+
 ### Parallel requests (p4 / p8) and MTP
 
 `serve` with `MAX_SEQS=4` (`CTX_SIZE=32768`) and `MAX_SEQS=8` (`CTX_SIZE=16384`),

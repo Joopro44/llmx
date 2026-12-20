@@ -6656,7 +6656,8 @@ private:
                 exact = true;
             } else if (tile == kinds.wide) {
                 TileCall c{};
-                const size_t nblk = nin / 32, gx = (nout + kTileOut - 1) / kTileOut;
+                const size_t wide_out = kinds.wide == kBF16Wide ? 128 : kTileOut;
+                const size_t nblk = nin / 32, gx = (nout + wide_out - 1) / wide_out;
                 const size_t kper = split_blocks(dev_.profile, dev_.caps, gx * tiles, nblk, dev_.profile.float_tile_split_per_cu);
                 c.w[0] = w, c.y[0] = yr, c.nout[0] = nout, c.nproj = 1, c.nin = nin, c.nrows = rows, c.add = add, c.kper = (unsigned)kper, c.parts = (unsigned)((nblk + kper - 1) / kper);
                 if (c.parts > 1) {
