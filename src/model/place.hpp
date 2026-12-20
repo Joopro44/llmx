@@ -186,9 +186,18 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
     // An embedded drafter's weights but those the head holds already, its embedding apart, and its KV layer or state slots, and where it carries a row (carries_row) the carried rows and the rows a mark saves.
     // A member holds its shards of the drafter's block and head (blocks::draft_head), each a buffer of its own beside the pass's, so the head's matrix counts here once more, or where it is tied with the embedding table.
     if (plan.drafter) {
-        std::vector<size_t> held;
+        // A drafter role sharing a pass head role's tensor and shard reads the same buffer (resolve_tensors' kept map), so it is not counted twice.
+        const auto same_shard = [](const Shard& a, const Shard& b) {
+            if (a.axis != b.axis || a.sections.size() != b.sections.size()) return false;
+            for (size_t i = 0; i < a.sections.size(); ++i) {
+                const ShardSection &x = a.sections[i], &y = b.sections[i];
+                if (x.units != y.units || x.unit != y.unit || x.tiles != y.tiles || x.replicate != y.replicate || x.align != y.align || x.uneven != y.uneven) return false;
+            }
+            return true;
+        };
+        std::vector<std::pair<size_t, Shard>> held;
         for (const Role& role : plan.pass)
-            if (role.part == Part::head && role.tensor && (width == 1 || role.shard.axis == Axis::none)) held.push_back(*role.tensor);
+            if (role.part == Part::head && role.tensor) held.push_back({*role.tensor, role.shard});
         // The drafter's gather of the target's embedding table is its embedding, counted where its first part runs even when the head holds the table tied (end_weights).
         std::optional<size_t> table;
         for (const Role& role : plan.pass)
@@ -202,7 +211,8 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
                 fp.drafter_embedding_held = width == 1 || !embedding_split(plan);
                 continue;
             }
-            if (role.tensor == table || std::find(held.begin(), held.end(), *role.tensor) != held.end()) continue;
+            const bool held_role = std::any_of(held.begin(), held.end(), [&](const auto& h) { return h.first == *role.tensor && same_shard(h.second, role.shard); });
+            if (role.tensor == table || held_role) continue;
             taken.push_back({{*role.tensor, role.kind == RoleKind::matrix}, &role});
         }
         std::sort(taken.begin(), taken.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
