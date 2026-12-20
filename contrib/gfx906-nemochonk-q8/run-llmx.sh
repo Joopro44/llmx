@@ -26,7 +26,7 @@
 #   KV_TOKENS         generate/bench default 32768; serve auto-fits unless set
 #   UBATCH            default 512
 #   N_CPU_MOE        default 0; set 1.. to move the first N layers' experts to RAM
-#   TENSOR_WIDTH     default 1; nemochonk refuses tensor groups
+#   TENSOR_WIDTH     default 1 (layer split); 2 runs one tensor group over both cards (LAYER_SHARES is then ignored)
 #   PORT             default 8090 (serve)
 #   CTX_SIZE         serve default 32768
 #   MAX_SEQS         serve requests served at once (default 1)
