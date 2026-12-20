@@ -446,16 +446,34 @@ inline size_t blocks_for(size_t tokens, size_t block_tokens) {
 
 // How a cache side is stored; the CLI's --cache-type-k and --cache-type-v.
 // native is a model's declared cache format (docs/DEEPSEEK4.md, section 4.3), which a model resolves before its storages; K and V rows under it are F32.
-enum class KVType { f32, f16, native };
-inline size_t kv_elem_bytes(KVType t) { return t == KVType::f16 ? 2 : 4; }
-// The same three names on every backend.
+enum class KVType { f32, f16, i8, native };
+inline size_t kv_elem_bytes(KVType t) { return t == KVType::i8 ? 1 : t == KVType::f16 ? 2 : 4; }
+inline size_t kv_scale_bytes(KVType t) { return t == KVType::i8 ? sizeof(float) : 0; }
+// An int8 cache side stores one signed byte per value plus one F32 scale per (KV head, token) row.
+inline size_t kv_scale_offset(KVType t, size_t heads, size_t tokens, size_t dim) {
+    if (t != KVType::i8) return 0;
+    const size_t values = size_mul(size_mul(heads, tokens), dim);
+    return size_mul(size_add(values, sizeof(float) - 1) / sizeof(float), sizeof(float));
+}
+inline size_t kv_block_bytes(KVType t, size_t heads, size_t tokens, size_t dim) {
+    const size_t values = size_mul(size_mul(heads, tokens), dim);
+    if (t != KVType::i8) return size_mul(values, kv_elem_bytes(t));
+    return size_add(kv_scale_offset(t, heads, tokens, dim), size_mul(size_mul(heads, tokens), sizeof(float)));
+}
+inline size_t kv_side_bytes(KVType t, size_t tokens, size_t heads, size_t dim) {
+    const size_t values = size_mul(size_mul(tokens, heads), dim);
+    if (t != KVType::i8) return size_mul(values, kv_elem_bytes(t));
+    return size_add(values, size_mul(size_mul(tokens, heads), sizeof(float)));
+}
+// The same names on every backend.
 inline KVType kv_type_of(const std::string& name) {
     if (name == "f32") return KVType::f32;
     if (name == "f16") return KVType::f16;
+    if (name == "int8") return KVType::i8;
     if (name == "native") return KVType::native;
-    throw std::runtime_error("unknown cache type '" + name + "' (f32, f16 or native)");
+    throw std::runtime_error("unknown cache type '" + name + "' (f32, f16, int8 or native)");
 }
-inline const char* kv_type_name(KVType t) { return t == KVType::f16 ? "f16" : t == KVType::native ? "native" : "f32"; }
+inline const char* kv_type_name(KVType t) { return t == KVType::f16 ? "f16" : t == KVType::i8 ? "int8" : t == KVType::native ? "native" : "f32"; }
 
 // A layer's pooled rows in its KV blocks: one row of `width` F32 values for each complete group of `tokens` positions, or none where `tokens` is 0 (BlockKVStorage::auxiliary_pool).
 struct AuxiliaryPool {

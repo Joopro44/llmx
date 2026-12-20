@@ -4433,6 +4433,15 @@ public:
         const int* sp = t.slots;
         unsigned heads = (unsigned)s.heads(layer), dim = (unsigned)s.dim(layer);
         int bt = (int)kBlockTokens, kh = t.k_half, vh = t.v_half;
+        if (s.k_type() == KVType::i8 || s.v_type() == KVType::i8) {
+            const auto code = [](KVType type) { return type == KVType::i8 ? 2 : type == KVType::f16 ? 1 : 0; };
+            const unsigned rows = (unsigned)t.rows, blocks = rows * heads;
+            const Args args(kc, vc, kp, vp, bp, sp, heads, dim, bt, code(s.k_type()), code(s.v_type()),
+                            (unsigned long long)s.k_block_bytes(layer), (unsigned long long)s.v_block_bytes(layer),
+                            (unsigned long long)s.k_scale_offset(layer), (unsigned long long)s.v_scale_offset(layer), rows);
+            launch(kKvWriteTypes, blocks, 1, args);
+            return;
+        }
         // A thread an element, so a narrow head leaves no lane of a block idle.
         if (floats > UINT32_MAX) throw std::runtime_error("kv_write: more than 2^32 elements in one write");
         unsigned n = (unsigned)floats;
@@ -4452,6 +4461,8 @@ public:
         if (!rope.pos) throw std::runtime_error(Api::prefix + "partial rope without positions");
         const KvTargets t = kv_targets(layer, views, n_views);
         GpuKVStorage<Api>& s = *t.s;
+        if (s.k_type() == KVType::i8 || s.v_type() == KVType::i8)
+            return Backend::norm_rope_kv(q, q_stride, n_head, q_w, k, v, kv_stride, n_head_kv, k_w, rope, rows, layer, views, n_views);
         if (t.rows != rows || !s.holds(layer, n_head_kv, dim)) throw std::runtime_error(Api::prefix + "norm_rope_kv inputs do not match the KV storage");
         span(*q.buffer, q.offset * sizeof(float), size_mul(size_add(size_mul(rows - 1, q_stride), size_mul(n_head, dim)), sizeof(float)));
         for (const CSlice& x : {CSlice(k), v}) span(*x.buffer, x.offset * sizeof(float), size_mul(size_mul(rows, kv_stride), sizeof(float)));
@@ -4488,6 +4499,8 @@ public:
         if (!a.pos) throw std::runtime_error(Api::prefix + "partial rope without positions");
         const KvTargets t = kv_targets(layer, views, n_views);
         GpuKVStorage<Api>& s = *t.s;
+        if (s.k_type() == KVType::i8 || s.v_type() == KVType::i8)
+            return Backend::norm_rope_kv_aux(a, rows, layer, views, n_views);
         if (t.rows != rows || !s.holds(layer, a.n_head_kv, D)) throw std::runtime_error(Api::prefix + "norm_rope_kv_aux inputs do not match the KV storage");
         const size_t aux_w = s.auxiliary_width(layer);
         const Ruled rule = ask(gpu_plan::Op::rope_kv_aux, kRopeKvAuxPlan, {{kAnyT, kAnyT, kAnyT}, rows, D, a.n_head_iq ? a.iq_dim : 0, aux_w});
@@ -4554,6 +4567,8 @@ public:
     // Rows of causal views below the tile rows, heads 256 wide, one rope stream and each gate beside its q head in raw, take a launch a row in row order once the call holds one row or a row reaches gated_shared_from.
     // The rule reads a row's own history, so a row has the same bits alone and beside others; views that take the tiles and every other call take the base's four calls.
     void gated_attention_layer(const GatedLayer& in, size_t layer, const KVView* views, size_t n_views, Slice out, int n_head, int n_head_kv, int head_dim, const OutputGate& g) override {
+        if (n_views && views && (storage(views[0]).k_type() == KVType::i8 || storage(views[0]).v_type() == KVType::i8))
+            return Backend::gated_attention_layer(in, layer, views, n_views, out, n_head, n_head_kv, head_dim, g);
         const auto by_row = [&](const KVView& v) { return v.causal && !v.window && !v.first && (v.extent ? v.extent : v.nq) < dev_.profile.attention_tile_rows; };
         const bool shape = n_views && views && head_dim == 256 && in.streams.count == 1 && in.rope_dim && in.rope_dim % 2 == 0 && in.rope_dim <= (size_t)head_dim && in.pos && in.q_w.buffer &&
                            in.k_w.buffer && n_head > 0 && n_head_kv > 0 && n_head % n_head_kv == 0 && g.gate.buffer == in.raw.buffer && g.gate.offset == in.raw.offset + (size_t)head_dim &&
@@ -4665,6 +4680,7 @@ public:
         GpuKVStorage<Api>& s = storage(views[0]);
         if (!s.holds(layer, (size_t)n_head_kv, (size_t)head_dim)) throw std::runtime_error(Api::prefix + "attention outside the KV view");
         // Views whose extent reaches attention_tile_rows, causal of 128- or 256-wide heads or non-causal of 64-wide, take the tile kernel, the rest the chunk kernel, by the view's extent and never by the call's rows.
+        const bool typed = s.k_type() == KVType::i8 || s.v_type() == KVType::i8;
         const size_t tile_rows = dev_.profile.attention_tile_rows;
         std::vector<int32_t> table, firsts, ends, wide, starts, narrow_rows;
         std::vector<RowRun> runs;   // the views as the rows' runs, for the layout of the twin written beside the output
@@ -4677,7 +4693,7 @@ public:
             const int32_t first = (int32_t)table.size();
             table.insert(table.end(), view.blocks, view.blocks + used);
             const size_t extent = view.extent ? view.extent : view.nq;
-            const bool tiled = !terms && !view.window && !view.first && extent >= tile_rows && (view.causal ? head_dim == 128 || head_dim == 256 : head_dim == 64) && view.nq;
+            const bool tiled = !typed && !terms && !view.window && !view.first && extent >= tile_rows && (view.causal ? head_dim == 128 || head_dim == 256 : head_dim == 64) && view.nq;
             if (tiled) {
                 wide.insert(wide.end(), {row0, (int32_t)view.nq, (int32_t)view.length, first, tiles});
                 const size_t tq = gpu_shape::attention_tile_queries((unsigned)head_dim);
@@ -4720,6 +4736,28 @@ public:
         int ratio = n_head / n_head_kv, bt = (int)kBlockTokens;
         int kh = s.k_type() == KVType::f16, vh = s.v_type() == KVType::f16;
         float scale = 1.0f / std::sqrt((float)head_dim);
+        if (typed) {
+            if (terms) throw std::runtime_error(Api::prefix + "int8 KV cache does not support attention terms");
+            if (head_dim % 32 || head_dim > 256) throw std::runtime_error(Api::prefix + "int8 KV cache attention needs a head width up to 256 in multiples of 32");
+            const auto code = [](KVType type) { return type == KVType::i8 ? 2 : type == KVType::f16 ? 1 : 0; };
+            const size_t max_slots = *std::max_element(ends.begin(), ends.end());
+            const size_t nsplit = typed_attention_splits(rows, (size_t)n_head, max_slots), chunk = (max_slots + nsplit - 1) / nsplit;
+            if (nsplit > 1) {
+                const size_t need = attention_parts_bytes(rows, (size_t)n_head, nsplit, (size_t)head_dim);
+                if (!parts_ || parts_->size() < need) parts_ = alloc(need, Memory::device);
+            }
+            float* pp = nsplit > 1 ? (float*)as_gpu<Api>(*parts_).data() : nullptr;
+            const unsigned jobs = (unsigned)(rows * (size_t)n_head), warps = kThreads / 32;
+            const Args args(q, o, kc, vc, tp, fp, ep, windowed ? sp : nullptr, (const unsigned*)nullptr, (int)rows, n_head, n_head_kv, bt, head_dim, scale,
+                            code(s.k_type()), code(s.v_type()), (unsigned long long)s.k_block_bytes(layer), (unsigned long long)s.v_block_bytes(layer),
+                            (unsigned long long)s.k_scale_offset(layer), (unsigned long long)s.v_scale_offset(layer), 0, 0u, 1, (int)nsplit, (int)chunk, pp);
+            launch(kAttentionI8, (unsigned)((jobs * nsplit + warps - 1) / warps), 1, args);
+            if (nsplit > 1) {
+                const Args merge(pp, o, (int)rows, n_head, (int)nsplit, head_dim);
+                launch(kAttentionI8Merge, (jobs + warps - 1) / warps, 1, merge);
+            }
+            return false;
+        }
         if (terms) {
             attend_terms(*terms, views, n_views, ends, out, q, o, kc, vc, tp, fp, ep, windowed ? sp : nullptr, rows, n_head, n_head_kv, head_dim, kh, vh, scale, gate);
             return true;
@@ -4869,6 +4907,7 @@ public:
             throw std::runtime_error(Api::prefix + "invalid sparse attention dimensions");
         GpuKVStorage<Api>& s = storage(views[0]);
         if (!s.holds(layer, (size_t)n_head_kv, (size_t)head_dim)) throw std::runtime_error(Api::prefix + "sparse attention outside the KV view");
+        const bool typed = s.k_type() == KVType::i8 || s.v_type() == KVType::i8;
         // A prompt's rows that see at most `dense` positions take attention's causal tile, as attention would choose it by the view's extent; their end of 0 skips them below.
         std::vector<int32_t> table, firsts, ends, wide, starts;
         bool has_first = false;
@@ -4881,7 +4920,7 @@ public:
             const int32_t first = (int32_t)table.size();
             table.insert(table.end(), view.blocks, view.blocks + used);
             const size_t extent = view.extent ? view.extent : view.nq;
-            const bool tiled = dense > view.length && !view.first && extent >= dev_.profile.attention_tile_rows && (head_dim == 128 || head_dim == 256);
+            const bool tiled = !typed && dense > view.length && !view.first && extent >= dev_.profile.attention_tile_rows && (head_dim == 128 || head_dim == 256);
             const size_t taken = tiled ? std::min(view.nq, dense - view.length) : 0;
             if (taken) {
                 wide.insert(wide.end(), {row0, (int32_t)taken, (int32_t)view.length, first, tiles});
@@ -4921,6 +4960,27 @@ public:
         const int* tp = ep + rows + wide.size() + (has_first ? rows : 0);
         int ratio = n_head / n_head_kv, bt = (int)kBlockTokens, kh = s.k_type() == KVType::f16, vh = s.v_type() == KVType::f16, stride = (int)slots, ng = (int)groups;
         float scale = 1.0f / std::sqrt((float)head_dim);
+        if (typed) {
+            if (head_dim % 32 || head_dim > 256) throw std::runtime_error(Api::prefix + "int8 KV cache attention needs a head width up to 256 in multiples of 32");
+            const auto code = [](KVType type) { return type == KVType::i8 ? 2 : type == KVType::f16 ? 1 : 0; };
+            const size_t nsplit = typed_attention_splits(rows, (size_t)n_head, slots), chunk = (slots + nsplit - 1) / nsplit;
+            if (nsplit > 1) {
+                const size_t need = attention_parts_bytes(rows, (size_t)n_head, nsplit, (size_t)head_dim);
+                if (!parts_ || parts_->size() < need) parts_ = alloc(need, Memory::device);
+            }
+            float* pp = nsplit > 1 ? (float*)as_gpu<Api>(*parts_).data() : nullptr;
+            const unsigned jobs = (unsigned)(rows * (size_t)n_head), warps = kThreads / 32;
+            const Args args(q, o, kc, vc, tp, fp, ep, has_first ? sp : nullptr, idp, (int)rows, n_head, n_head_kv, bt, head_dim, scale,
+                            code(s.k_type()), code(s.v_type()), (unsigned long long)s.k_block_bytes(layer), (unsigned long long)s.v_block_bytes(layer),
+                            (unsigned long long)s.k_scale_offset(layer), (unsigned long long)s.v_scale_offset(layer), stride, shift, ng,
+                            (int)nsplit, (int)chunk, pp);
+            launch(kAttentionI8, (unsigned)((jobs * nsplit + warps - 1) / warps), 1, args);
+            if (nsplit > 1) {
+                const Args merge(pp, o, (int)rows, n_head, (int)nsplit, head_dim);
+                launch(kAttentionI8Merge, (jobs + warps - 1) / warps, 1, merge);
+            }
+            return false;
+        }
         if (head_dim == 128 || head_dim == 256) {
             // The leading tiled rows are not launched; tiled rows past a sparse one get zeros from the merge (SPARSE) and are written over by the tile after it.
             size_t lead = 0;
@@ -6108,6 +6168,12 @@ private:
     }
     // The rows a pass's per-row kernel takes at once, priced (scratch_sizes): its replies and one view short of the prompt tile; more take turns in that buffer (attend).
     size_t per_row_rows(size_t replies) const { return size_add(replies, std::max<size_t>(1, dev_.profile.attention_tile_rows) - 1); }
+    // Splits of a typed-KV attention call: enough warps to fill the compute units, at least 64 slots a split, at most 32 splits.
+    size_t typed_attention_splits(size_t rows, size_t n_head, size_t slots) const {
+        const size_t jobs = size_mul(rows, n_head), units = std::max<size_t>(1, dev_.caps.compute_units);
+        const size_t target = std::max<size_t>(1, (8 * units + jobs - 1) / jobs);
+        return std::min({size_t(32), target, std::max<size_t>(1, slots / 64)});
+    }
     // A sparse row's slots a split, doubled from the profile's until the splits fit a block.
     size_t sparse_split_ids(size_t slots) const {
         size_t ids_per = std::max<size_t>(1, dev_.profile.sparse_split_ids);

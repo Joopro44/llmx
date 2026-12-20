@@ -42,6 +42,9 @@ public:
     // Block b of a layer's side starts at byte b times these and holds [kv_head][token][head_dim] of that layer in the side's type.
     size_t k_block_bytes(size_t layer) const { return kblock_[layer]; }
     size_t v_block_bytes(size_t layer) const { return vblock_[layer]; }
+    // Where an int8 side's per-(head, token) F32 scales sit in its block, 0 for the other types.
+    size_t k_scale_offset(size_t layer) const { return kscale_[layer]; }
+    size_t v_scale_offset(size_t layer) const { return vscale_[layer]; }
     size_t auxiliary_width(size_t layer) const { return aux_widths_.at(layer); }
     size_t auxiliary_block_bytes(size_t layer) const { return auxblock_.at(layer); }
     // A layer's auxiliary block holds its tokens' rows, then with a pool of c one row of the pool's width for each complete group of c tokens, which select_kv writes as the group completes.
@@ -161,7 +164,7 @@ protected:
                    size_t max_tokens, KVType kt, KVType vt, const std::vector<size_t>& auxiliary_widths = {}, const std::vector<AuxiliaryPool>& auxiliary_pools = {},
                    Memory memory = Memory::device)
         : owner_(&owner), prefix_(prefix), bt_(block_tokens), layers_(shapes.size()), shapes_(shapes),
-          max_(blocks_for(max_tokens, block_tokens)), kt_(kt), vt_(vt), kblock_(layers_), vblock_(layers_),
+          max_(blocks_for(max_tokens, block_tokens)), kt_(kt), vt_(vt), kblock_(layers_), vblock_(layers_), kscale_(layers_), vscale_(layers_),
           k_(layers_), v_(layers_), auxiliary_(layers_), aux_widths_(layers_), aux_pools_(layers_), auxblock_(layers_), memory_(memory) {
         const size_t layers = layers_;
         if (!auxiliary_widths.empty() && auxiliary_widths.size() != layers)
@@ -170,9 +173,10 @@ protected:
             fail("auxiliary pool count differs from its layers");
         size_t total = 0;
         for (size_t l = 0; l < layers; ++l) {
-            const size_t values = size_mul(size_mul(shapes_[l].heads, block_tokens), shapes_[l].dim);
-            kblock_[l] = size_mul(values, kv_elem_bytes(kt));
-            vblock_[l] = size_mul(values, kv_elem_bytes(vt));
+            kblock_[l] = kv_block_bytes(kt, shapes_[l].heads, block_tokens, shapes_[l].dim);
+            vblock_[l] = kv_block_bytes(vt, shapes_[l].heads, block_tokens, shapes_[l].dim);
+            kscale_[l] = kv_scale_offset(kt, shapes_[l].heads, block_tokens, shapes_[l].dim);
+            vscale_[l] = kv_scale_offset(vt, shapes_[l].heads, block_tokens, shapes_[l].dim);
             total = size_add(total, size_add(kblock_[l], vblock_[l]));
         }
         for (size_t l = 0; l < layers; ++l) {
@@ -226,7 +230,7 @@ private:
     // Growth runs on the device's thread, a stage's in a server, while the scheduler's thread reads what is backed for its accounting.
     std::atomic<size_t> backed_{0}, peak_{0};
     KVType kt_, vt_;
-    std::vector<size_t> kblock_, vblock_;
+    std::vector<size_t> kblock_, vblock_, kscale_, vscale_;
     size_t total_block_bytes_ = 0;
     std::vector<BufferPtr> k_, v_;
     std::vector<BufferPtr> auxiliary_;

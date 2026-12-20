@@ -81,8 +81,8 @@ Each row gives the long spelling with its value, the short one, the default, wha
 | `--ubatch N` | `-ub` | the widest the devices read faster, where memory allows, else 512, 2048 or the widest that fits with --expert-cache | Prompt tokens read in one pass. A longer prompt is read in slices | model commands |
 | `--kv-tokens N` | `-kv` | the model context; for serve, what the devices' free memory holds | Tokens of conversation memory (KV cache), in whole blocks, backed at load. A server's requests share them | model commands |
 | `--kv-host` | `-kh` | off | Keep the active KV cache's K, V and auxiliary blocks in pinned host memory that the device reads and writes in place, charged to host memory instead of device memory. `--kv-tokens` and the pool are fitted to host memory; a host without room refuses by name | model commands |
-| `--cache-type-k T` | `-ctk` | f16 | Key cache: f16 (default) or f32; native, the model's declared format, where one is declared, which is then the default | model commands |
-| `--cache-type-v T` | `-ctv` | f16 | Value cache: f16 (default) or f32; native, the model's declared format, where one is declared, which is then the default | model commands |
+| `--cache-type-k T` | `-ctk` | f16 | Key cache: f16 (default), f32 or int8; native, the model's declared format, where one is declared, which is then the default | model commands |
+| `--cache-type-v T` | `-ctv` | f16 | Value cache: f16 (default), f32 or int8; native, the model's declared format, where one is declared, which is then the default | model commands |
 | `--n-cpu-moe N` | `-ncm` | 0 | Keep the experts of the first N mixture-of-experts layers on the CPU | model commands |
 | `--cpu-moe` | `-cm` | off | Keep the experts of all mixture-of-experts layers on the CPU | model commands |
 | `--moe-stream-from N` | `-msf` | 0 | Copy those experts to the device for a prompt of at least N tokens. Use 0 to disable this. Generated tokens and one-token prompts stay on CPU. | model commands |
@@ -1001,7 +1001,9 @@ How homes are chosen, fitted and reported is in [MOE-OFFLOAD](MOE-OFFLOAD.md) (E
 
 ## KV cache types (`--cache-type-k`, `--cache-type-v`)
 
-Each side of the KV cache is stored as `f16`, the default, or `f32`, chosen separately, or as `native` where the model declares a format, which is its default there.
+Each side of the KV cache is stored as `f16`, the default, `f32` or `int8`, chosen separately, or as `native` where the model declares a format, which is its default there.
+An `int8` side stores each value as a signed byte with one F32 scale per (KV head, token) row, symmetric at `amax / 127`; auxiliary planes stay F32.
+The CPU and ROCm backends implement `int8` KV; ROCm attention over it takes head widths that are multiples of 32 up to 256 and no attention terms, and Vulkan refuses `int8` KV by name. `--kv-host` combines with `int8` KV.
 Why `f16` is the default, and what it costs, is in [KV-CACHE](KV-CACHE.md) (Cache types).
 
 `native` stores the cache in the format the model declares for it, and only a model that declares one takes it.

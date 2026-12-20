@@ -873,7 +873,7 @@ The layout inside a block is `[kv_head][token][head_dim]` so a head's keys withi
 The block size starts at 64 tokens, half the CPU's, because the attention workgroup reads a block per iteration and smaller blocks waste less tail per sequence on the device that bounds concurrency; screened on the real models the same way the CPU's 128 was, 32, 64 and 128 measured within noise and 64 kept (sub-step 7).
 
 Each side is stored as f32 or f16 (`--cache-type-k`, `--cache-type-v`,
-the same flags and meaning on the CPU). An f16 side is written by the
+the same flags and meaning on the CPU); `int8` is refused by name on this backend. An f16 side is written by the
 kernels with an explicit round-to-nearest-even in the bits (`f16.glsl`),
 because `packHalf2x16` leaves the rounding to the driver and a driver
 that truncates makes the device cache differ from the CPU's by an f16

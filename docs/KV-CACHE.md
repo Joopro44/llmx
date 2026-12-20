@@ -245,17 +245,21 @@ Over several devices the server first prints what each device was given, as `ben
 
 ## Cache types (`--cache-type-k`, `--cache-type-v`)
 
-Each side of the KV cache is stored as `f16`, the default, or `f32`, chosen separately because keys feed every attention score while values are averaged under the softmax, so values tolerate less precision first.
+Each side of the KV cache is stored as `f16`, the default, `f32` or `int8`, chosen separately because keys feed every attention score while values are averaged under the softmax, so values tolerate less precision first.
 An f16 side is written with round-to-nearest and read back exactly as stored, so what differs between the types is the stored precision, not the arithmetic.
 The flags mean the same thing on every backend (`generate`, `chat`, `logits`, `perplexity`, `serve` and `bench --model` all take them); a backend that cannot store a type refuses it rather than substituting.
 `f16` halves the cache, which is what a long context on a small card needs: Qwen3-8B at a 16k context does not fit a 16 GB card with an f32 cache.
 It is the default because it costs nothing the correctness gate can see (the perplexity delta against the reference implementation is 0.001254 on the 8B Q8_0 excerpt against f32's 0.001374, both well inside a 0.01 bound) and because a decode step reads the whole cache, so a 512-token generation on Qwen3-0.6B runs 6 percent faster.
 Pass `f32` on both sides to store the cache exactly.
 
+`int8` stores each side as one signed byte per value with one F32 scale per (KV head, token) row: a row is scaled symmetrically to `[-127, 127]` at `scale = amax / 127` and read back as `q * scale` in F32 arithmetic.
+The block bytes include the row scales; the auxiliary plane stays F32 under every cache type.
+The CPU and ROCm backends implement `int8` KV; ROCm attention over it takes head widths that are multiples of 32 up to 256 and no attention terms, while Vulkan refuses `int8` KV by name.
+`--kv-host` combines with `int8` KV.
+
 ## Out of scope
 
-- Quantized KV, a separate change with its own HF gate. F16 storage came
-  as one and is the default (`docs/CLI.md`, KV cache types).
+- Other quantized KV formats, such as block-scaled or FP8 caches; `int8` is the symmetric per-row form above. F16 storage came as one and is the default (`docs/CLI.md`, KV cache types).
 - Scheduler, admission, continuous batching across sequences.
 - A prefix index beyond the server's donor list.
 - Any change to attention arithmetic or reduction order.

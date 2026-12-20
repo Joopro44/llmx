@@ -82,6 +82,7 @@ inline std::unique_ptr<BlockKVStorage> VulkanBackend::kv_alloc(size_t layers, si
                                                           KVType v_type,
                                                           const std::vector<size_t>& auxiliary_widths, const std::vector<AuxiliaryPool>& auxiliary_pools,
                                                           const std::vector<KVShape>& layer_shapes, bool host) {
+    if (k_type == KVType::i8 || v_type == KVType::i8) throw std::runtime_error("vulkan: int8 KV cache is not supported on this backend");
     const std::vector<KVShape> shapes = BlockKVStorage::shapes("vulkan", layers, n_head_kv, head_dim, layer_shapes);
     if (shapes.empty()) throw std::runtime_error("vulkan: KV storage without layers, or heads without width");
     for (const KVShape& shape : shapes) {

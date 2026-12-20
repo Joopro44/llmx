@@ -77,6 +77,10 @@ public:
     float* v(size_t layer, int32_t id) { return (float*)vraw(layer, id); }
     uint16_t* kh(size_t layer, int32_t id) { return (uint16_t*)kraw(layer, id); }
     uint16_t* vh(size_t layer, int32_t id) { return (uint16_t*)vraw(layer, id); }
+    int8_t* ki(size_t layer, int32_t id) { return (int8_t*)kraw(layer, id); }
+    int8_t* vi(size_t layer, int32_t id) { return (int8_t*)vraw(layer, id); }
+    float* kscale(size_t layer, int32_t id) { return (float*)(kraw(layer, id) + k_scale_offset(layer)); }
+    float* vscale(size_t layer, int32_t id) { return (float*)(vraw(layer, id) + v_scale_offset(layer)); }
     // The address of `token`'s auxiliary row of `layer` for `view`, the row kv_write stores, at the token's place among its block's token rows.
     float* auxiliary_row(size_t layer, const KVView& view, size_t token) const {
         const size_t bt = block_tokens();
@@ -998,6 +1002,20 @@ public:
             _mm_storeu_si128((__m128i*)(d + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
         for (; i < n; ++i) d[i] = f32_to_f16(src[i]);
     }
+    // A row of floats into an int8 cache row and its scale returned.
+    float kv_store_i8(int8_t* dst, const float* src, size_t n) const {
+        float amax = 0.0f;
+        for (size_t i = 0; i < n; ++i) amax = std::max(amax, std::fabs(src[i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        for (size_t i = 0; i < n; ++i) dst[i] = (int8_t)std::clamp((int)std::nearbyint(src[i] * inv), -127, 127);
+        return scale;
+    }
+    float dot_f32_i8(const float* q, const int8_t* k, float scale, size_t n) const {
+        float sum = 0.0f;
+        for (size_t i = 0; i < n; ++i) sum = std::fma(q[i], (float)k[i], sum);
+        return sum * scale;
+    }
     // Replaces w[t - begin] by exp(w[t - begin] - top) over [begin, end) and returns their sum, each KV_BLOCK_TOKENS block of absolute positions summed from zero first (docs/PRECISION.md, Attention value sums).
     static float block_exp_sum(float* w, size_t begin, size_t end, float top) {
         float sum = 0.0f;
@@ -1074,8 +1092,18 @@ public:
                 for (size_t h = 0; h < heads; ++h) {
                     const size_t in = ((row0 + b) * heads + h) * dim;
                     const size_t out = (h * bt + t % bt) * dim;
-                    kv_store(s.kraw(layer, id) + out * kv_elem_bytes(s.k_type()), s.k_type(), k + in, dim);
-                    kv_store(s.vraw(layer, id) + out * kv_elem_bytes(s.v_type()), s.v_type(), v + in, dim);
+                    if (s.k_type() == KVType::i8) {
+                        const size_t row = h * bt + t % bt;
+                        s.kscale(layer, id)[row] = kv_store_i8(s.ki(layer, id) + out, k + in, dim);
+                    } else {
+                        kv_store(s.kraw(layer, id) + out * kv_elem_bytes(s.k_type()), s.k_type(), k + in, dim);
+                    }
+                    if (s.v_type() == KVType::i8) {
+                        const size_t row = h * bt + t % bt;
+                        s.vscale(layer, id)[row] = kv_store_i8(s.vi(layer, id) + out, v + in, dim);
+                    } else {
+                        kv_store(s.vraw(layer, id) + out * kv_elem_bytes(s.v_type()), s.v_type(), v + in, dim);
+                    }
                 }
             }
             row0 += batch;
@@ -1150,6 +1178,15 @@ public:
                     float max_score = -std::numeric_limits<float>::infinity();
                     for (size_t t0 = begin - begin % bt; t0 < end; t0 += bt) {
                         const size_t n = std::min(bt, end - t0);
+                        if (s.k_type() == KVType::i8) {
+                            const int8_t* kb = s.ki(layer, view.blocks[t0 / bt]) + kvh * bt * hd;
+                            const float* ks = s.kscale(layer, view.blocks[t0 / bt]) + kvh * bt;
+                            for (size_t j = t0 < begin ? begin - t0 : 0; j < n; ++j) {
+                                scores[t0 + j] = dot_f32_i8(q, kb + j * hd, ks[j], hd) * scale;
+                                max_score = std::max(max_score, scores[t0 + j]);
+                            }
+                            continue;
+                        }
                         if (s.k_type() == KVType::f16) {
                             const uint16_t* kb = s.kh(layer, view.blocks[t0 / bt]) + kvh * bt * hd;
                             for (size_t j = t0 < begin ? begin - t0 : 0; j < n; ++j) {
@@ -1174,6 +1211,22 @@ public:
                     const auto vblock = [&](size_t t0) {
                         return s.v(layer, view.blocks[t0 / bt]) + kvh * bt * hd;
                     };
+                    if (s.v_type() == KVType::i8) {
+                        for (size_t d = 0; d < hd; ++d) {
+                            float acc = 0.0f;
+                            for (size_t t0 = begin - begin % bt; t0 < end; t0 += bt) {
+                                const int8_t* vb = s.vi(layer, view.blocks[t0 / bt]) + kvh * bt * hd + d;
+                                const float* vs = s.vscale(layer, view.blocks[t0 / bt]) + kvh * bt;
+                                const size_t n = std::min(bt, end - t0);
+                                float part = 0.0f;
+                                for (size_t j = t0 < begin ? begin - t0 : 0; j < n; ++j)
+                                    part = std::fma(scores[t0 + j] * vs[j], (float)vb[j * hd], part);
+                                acc += part;
+                            }
+                            dst[d] = acc;
+                        }
+                        continue;
+                    }
                     if (s.v_type() == KVType::f16) {
                         // Eight halves widened per load through F16C.
                         const auto vblock16 = [&](size_t t0) {
@@ -1341,7 +1394,12 @@ public:
                         const int32_t block = view.blocks[token / bt];
                         const size_t in_block = token % bt;
                         float score;
-                        if (storage.k_type() == KVType::f16) {
+                        if (storage.k_type() == KVType::i8) {
+                            const int8_t* k = storage.ki(layer, block) +
+                                (kv_head * bt + in_block) * hd;
+                            const float ks = storage.kscale(layer, block)[kv_head * bt + in_block];
+                            score = dot_f32_i8(q, k, ks, hd) * scale;
+                        } else if (storage.k_type() == KVType::f16) {
                             const uint16_t* k = storage.kh(layer, block) +
                                 (kv_head * bt + in_block) * hd;
                             score = dot_f32_f16(q, k, hd) * scale;
@@ -1366,7 +1424,14 @@ public:
                         denominator += weight;
                         const int32_t block = view.blocks[token / bt];
                         const size_t in_block = token % bt;
-                        if (storage.v_type() == KVType::f16) {
+                        if (storage.v_type() == KVType::i8) {
+                            const int8_t* v = storage.vi(layer, block) +
+                                (kv_head * bt + in_block) * hd;
+                            const float vs = storage.vscale(layer, block)[kv_head * bt + in_block];
+                            const float w = weight * vs;
+                            for (size_t d = 0; d < hd; ++d)
+                                dst[d] = std::fma(w, (float)v[d], dst[d]);
+                        } else if (storage.v_type() == KVType::f16) {
                             const uint16_t* v = storage.vh(layer, block) +
                                 (kv_head * bt + in_block) * hd;
                             for (size_t d = 0; d < hd; ++d)

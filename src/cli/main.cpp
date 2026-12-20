@@ -2289,10 +2289,10 @@ bool print_usage(const std::string& command, std::ostream& out) {
     const infer::Sampling sampling;
     const ExecOptions defaults;
     const infer::ModelOptions caches;
-    // A cache side's two types, the model's default first and marked.
+    // A cache side's types, the model's default first and marked.
     const auto cache_types = [](backend::KVType d) {
-        const backend::KVType other = d == backend::KVType::f16 ? backend::KVType::f32 : backend::KVType::f16;
-        return std::string(backend::kv_type_name(d)) + " (default) or " + backend::kv_type_name(other) +
+        const std::string other = d == backend::KVType::f16 ? "f32 or int8" : d == backend::KVType::f32 ? "f16 or int8" : "f16 or f32";
+        return std::string(backend::kv_type_name(d)) + " (default), " + other +
                "; native, the model's declared format, where one is declared, which is then the default";
     };
     const auto image_options = [&]() {

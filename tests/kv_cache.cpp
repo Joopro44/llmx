@@ -543,6 +543,123 @@ void attention_over_blocks() {
     }
 }
 
+// An int8 side stores one signed byte per value plus one F32 scale per (KV head, token) row, symmetric at amax/127, and attention over int8 or mixed int8/f16 sides matches a double reference over the dequantized rows.
+void int8_cache() {
+    backend::CpuBackend cpu;
+    cpu.set_threads(2);
+    const size_t bt = cpu.kv_layout().block_tokens;
+    const int n_head = 4, n_head_kv = 2, head_dim = 40;
+    require(backend::kv_type_of("int8") == backend::KVType::i8 && std::string(backend::kv_type_name(backend::KVType::i8)) == "int8",
+            "int8 cache type is not named");
+    require(backend::kv_block_bytes(backend::KVType::i8, 2, 4, 40) == 352 && backend::kv_scale_offset(backend::KVType::i8, 2, 4, 40) == 320,
+            "int8 block bytes do not hold aligned values and a scale per row");
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+    const size_t n_past = bt + 3, nbatch = 2, sequence = n_past + nbatch;
+    const std::pair<backend::KVType, backend::KVType> sides[] = {
+        {backend::KVType::i8, backend::KVType::i8},
+        {backend::KVType::i8, backend::KVType::f16},
+        {backend::KVType::f16, backend::KVType::i8},
+    };
+    for (const auto& [kt, vt] : sides) {
+        auto st = cpu.kv_alloc(1, n_head_kv, head_dim, 8 * bt, kt, vt);
+        auto& raw = dynamic_cast<backend::CpuKVStorage&>(*st);
+        require(raw.k_block_bytes(0) == backend::kv_block_bytes(kt, n_head_kv, bt, head_dim) &&
+                raw.v_block_bytes(0) == backend::kv_block_bytes(vt, n_head_kv, bt, head_dim),
+                "int8 storage block bytes differ from the layout");
+        std::vector<float> K(sequence * n_head_kv * head_dim), V(K.size());
+        std::vector<float> Q(nbatch * n_head * head_dim);
+        for (auto& x : K) x = uni(rng);
+        for (auto& x : V) x = uni(rng);
+        for (auto& x : Q) x = uni(rng);
+        infer::BlockPool pool; pool.configure(st->max_blocks());
+        infer::KVSequence seq(&pool, bt);
+        seq.prepare(n_past);
+        const auto Kb = cpu.adopt(K.data(), K.size() * sizeof(float));
+        const auto Vb = cpu.adopt(V.data(), V.size() * sizeof(float));
+        const auto Qb = cpu.adopt(Q.data(), Q.size() * sizeof(float));
+        const backend::KVView history = seq.view(st.get());
+        cpu.kv_write(0, &history, 1, {Kb.get(), 0}, {Vb.get(), 0});
+        seq.commit();
+        seq.prepare(nbatch);
+        const backend::KVView view = seq.view(st.get());
+        const size_t tail = n_past * (size_t)n_head_kv * (size_t)head_dim;
+        cpu.kv_write(0, &view, 1, {Kb.get(), tail}, {Vb.get(), tail});
+        std::vector<float> out(Q.size(), 0.0f);
+        const auto ob = cpu.adopt(out.data(), out.size() * sizeof(float));
+        cpu.attention({Qb.get(), 0}, 0, &view, 1, {ob.get(), 0}, n_head, n_head_kv, head_dim);
+
+        // The dequantized rows and the stored scales, matching the write rule.
+        std::vector<float> Dk(K.size()), Dv(V.size());
+        const auto quant = [&](const std::vector<float>& src, std::vector<float>& dst, bool int8) {
+            for (size_t row = 0; row < sequence * (size_t)n_head_kv; ++row) {
+                const float* s = src.data() + row * head_dim;
+                float* d = dst.data() + row * head_dim;
+                if (!int8) {
+                    for (int e = 0; e < head_dim; ++e) d[e] = s[e];
+                    continue;
+                }
+                float amax = 0.0f;
+                for (int e = 0; e < head_dim; ++e) amax = std::max(amax, std::fabs(s[e]));
+                const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                for (int e = 0; e < head_dim; ++e) {
+                    const int q = std::clamp((int)std::nearbyint(s[e] * inv), -127, 127);
+                    d[e] = (float)q * scale;
+                }
+            }
+        };
+        quant(K, Dk, kt == backend::KVType::i8);
+        quant(V, Dv, vt == backend::KVType::i8);
+        // Check a written int8 row's bytes and scale directly.
+        {
+            const size_t t = 1, h = 1;
+            const int32_t id = view.blocks[t / bt];
+            const size_t in_block = h * bt + t % bt;
+            const size_t row = t * (size_t)n_head_kv + h;
+            if (kt == backend::KVType::i8) {
+                const float* s = K.data() + row * head_dim;
+                float amax = 0.0f;
+                for (int e = 0; e < head_dim; ++e) amax = std::max(amax, std::fabs(s[e]));
+                const float scale = amax / 127.0f, inv = 127.0f / amax;
+                require(raw.kscale(0, id)[in_block] == scale, "int8 K scale differs from amax/127");
+                for (int e = 0; e < head_dim; ++e)
+                    require(raw.ki(0, id)[in_block * head_dim + e] == (int8_t)std::clamp((int)std::nearbyint(s[e] * inv), -127, 127),
+                            "int8 K byte differs from the rounded scaled value");
+            }
+            if (vt == backend::KVType::i8) {
+                const float* s = V.data() + row * head_dim;
+                float amax = 0.0f;
+                for (int e = 0; e < head_dim; ++e) amax = std::max(amax, std::fabs(s[e]));
+                require(raw.vscale(0, id)[in_block] == amax / 127.0f, "int8 V scale differs from amax/127");
+            }
+        }
+        const double scale = 1.0 / std::sqrt((double)head_dim);
+        for (size_t b = 0; b < nbatch; ++b)
+            for (int h = 0; h < n_head; ++h) {
+                const size_t kvh = (size_t)(h / (n_head / n_head_kv)), end = n_past + b + 1;
+                std::vector<double> sc(end);
+                double mx = -1e300;
+                for (size_t t = 0; t < end; ++t) {
+                    double s = 0;
+                    for (int d = 0; d < head_dim; ++d)
+                        s += (double)Q[(b * n_head + h) * head_dim + d] * Dk[(t * n_head_kv + kvh) * head_dim + d];
+                    sc[t] = s * scale;
+                    mx = std::max(mx, sc[t]);
+                }
+                double sum = 0;
+                for (auto& x : sc) { x = std::exp(x - mx); sum += x; }
+                for (int d = 0; d < head_dim; ++d) {
+                    double acc = 0;
+                    for (size_t t = 0; t < end; ++t)
+                        acc += sc[t] / sum * Dv[(t * n_head_kv + kvh) * head_dim + d];
+                    const double got = out[(b * n_head + h) * head_dim + d];
+                    require(std::fabs(got - acc) <= 2e-4 * (1.0 + std::fabs(acc)), "int8 attention differs from the reference");
+                }
+            }
+    }
+}
+
 // Layers of two shapes in one storage, as a drafter's own layers beside its target's: each layer's blocks are sized by its shape, a growth keeps every layer's history, and attention on each layer matches a double reference.
 // An op that names another layer's shape is refused, and shapes given equal to the storage's one shape change no byte count.
 void layer_shapes() {
@@ -1387,6 +1504,7 @@ int main() {
         growth_steps_and_peak();
         growth_hooks();
         attention_over_blocks();
+        int8_cache();
         layer_shapes();
         attention_window();
         model_transaction();
@@ -1402,7 +1520,7 @@ int main() {
         host_pool_pressure();
         replay_by_class();
         std::cout << "KV cache: pool, sequence, ownership, on-demand storage, growth steps and peak, growth hooks, "
-                     "reset, paged attention, layers of their own shape, windowed attention, failed-step transactions, retire-before-release and replay by class pass\n";
+                     "reset, paged attention, int8 cache, layers of their own shape, windowed attention, failed-step transactions, retire-before-release and replay by class pass\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

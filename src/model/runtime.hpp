@@ -481,9 +481,11 @@ inline size_t kv_tokens(const ModelPlan& plan, const ModelOptions& options) {
 
 // The bytes one layer of `shape` keeps per position: K and V at the requested types, with any auxiliary row kept in F32.
 inline size_t kv_bytes_per_position(backend::KVShape shape, const ModelOptions& options, size_t auxiliary = 0) {
-    return backend::size_add(backend::size_mul(backend::size_mul(shape.heads, shape.dim),
-                             backend::kv_elem_bytes(options.kv_k) + backend::kv_elem_bytes(options.kv_v)),
-                             backend::size_mul(auxiliary, sizeof(float)));
+    const size_t values = backend::size_mul(shape.heads, shape.dim);
+    const size_t sides = backend::size_add(
+        backend::size_mul(values, backend::kv_elem_bytes(options.kv_k) + backend::kv_elem_bytes(options.kv_v)),
+        backend::size_mul(shape.heads, backend::kv_scale_bytes(options.kv_k) + backend::kv_scale_bytes(options.kv_v)));
+    return backend::size_add(sides, backend::size_mul(auxiliary, sizeof(float)));
 }
 inline size_t kv_bytes_per_position(const ModelPlan& plan, const ModelOptions& options, size_t auxiliary = 0) {
     return kv_bytes_per_position(backend::KVShape{plan.kv_heads, plan.head_dim}, options, auxiliary);
@@ -502,6 +504,7 @@ inline void settle_cache(ModelPlan& plan, ModelOptions& options) {
     const auto side = [](KVType& t, bool given, const char* flag) {
         if (!given) t = KVType::native;
         else if (t == KVType::f16) throw std::runtime_error(std::string(flag) + ": this model keeps its cache in native or f32, not f16");
+        else if (t == KVType::i8) throw std::runtime_error(std::string(flag) + ": this model keeps its cache in native or f32, not int8");
     };
     side(options.kv_k, options.kv_k_given, "--cache-type-k");
     side(options.kv_v, options.kv_v_given, "--cache-type-v");

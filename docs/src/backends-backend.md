@@ -146,14 +146,14 @@ placement contracts in `docs/EXECUTION.md`.
   a Q4_0, Q4_1 or Q6_K head.
   A `cap` above 0 softcaps the logits as `softcap` does, which a device may apply to the head's output before it leaves device memory.
 - `kv_layout()`, `kv_alloc(layers, n_head_kv, head_dim, max_tokens, k_type,
-  v_type, auxiliary_widths = {}, auxiliary_pools = {}, layer_shapes = {})`, `kv_write(layer, views, n_views, k, v,
+  v_type, auxiliary_widths = {}, auxiliary_pools = {}, layer_shapes = {}, host = false)`, `kv_write(layer, views, n_views, k, v,
   auxiliary = {})`: the backend-owned half of
   the paged KV cache in `docs/KV-CACHE.md`. Each side is stored as
-  `KVType::f32` or `KVType::f16` (the CLI's `--cache-type-k` and
+  `KVType::f32`, `KVType::f16` or `KVType::i8` (the CLI's `--cache-type-k` and
   `--cache-type-v`), and a backend without a type throws rather than
   substituting one. `kv_type_of(name)` and `kv_type_name(type)` hold the
-  three names, `f32`, `f16` and `native`, the same on every backend; an unknown name
-  throws. `KVType::native` is a model's declared cache format, which the model resolves before its storages (`settle_cache` in `model/runtime.hpp`), so a storage is handed f32 or f16. The backend chooses the block size and
+  four names, `f32`, `f16`, `int8` and `native`, the same on every backend; an unknown name
+  throws. `KVType::native` is a model's declared cache format, which the model resolves before its storages (`settle_cache` in `model/runtime.hpp`), so a storage is handed f32, f16 or int8. `int8` stores a signed byte per value and one F32 scale per (KV head, token) row; the backend chooses the block size and
   the layout inside a block; the model layer hands it `KVView`s (storage
   handle, block table, committed length, `nq` rows of this pass, and the
   rows' extent as in `RowRuns`) and never computes an offset. Rows are laid out in view order and view `v`'s rows go

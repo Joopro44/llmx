@@ -28,6 +28,7 @@
 #   N_CPU_MOE        default 0; set 1.. to move the first N layers' experts to RAM
 #   TENSOR_WIDTH     default 1 (layer split); 2 runs one tensor group over both cards (LAYER_SHARES is then ignored)
 #   KV_HOST          default 0; 1 keeps the active KV cache in pinned host memory (--kv-host)
+#   KV_TYPE          default empty (llmx f16); set int8, f32 or native for both --cache-type-k and --cache-type-v
 #   PORT             default 8090 (serve)
 #   CTX_SIZE         serve default 32768
 #   MAX_SEQS         serve requests served at once (default 1)
@@ -54,6 +55,7 @@ UBATCH="${UBATCH:-512}"
 N_CPU_MOE="${N_CPU_MOE:-0}"
 TENSOR_WIDTH="${TENSOR_WIDTH:-1}"
 KV_HOST="${KV_HOST:-0}"
+KV_TYPE="${KV_TYPE:-}"
 LOAD_MODE="${LOAD_MODE:-auto}"
 PORT="${PORT:-8090}"
 CTX_SIZE="${CTX_SIZE:-32768}"
@@ -128,6 +130,9 @@ COMMON=(
 )
 if [[ "$KV_HOST" == 1 ]]; then
   COMMON+=(--kv-host)
+fi
+if [[ -n "$KV_TYPE" ]]; then
+  COMMON+=(--cache-type-k "$KV_TYPE" --cache-type-v "$KV_TYPE")
 fi
 if (( TENSOR_WIDTH == 1 )); then
   COMMON+=(--layer-shares "$LAYER_SHARES")

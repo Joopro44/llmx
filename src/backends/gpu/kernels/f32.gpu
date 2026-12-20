@@ -1825,6 +1825,171 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_write(void* kc, v
     kv_store(vc, out, v[i], v_half);
 }
 
+// One row of a typed KV side (0 F32, 1 F16, 2 int8): int8 rounds the row to [-127, 127] with an F32 scale per (head, token) after the block's values.
+__device__ inline void kv_row_store_types(void* cache, unsigned long long block_offset, unsigned long long scale_off, unsigned long long row_index, size_t dim,
+                                          int type, const float* src, float* smax) {
+    char* base = (char*)cache + block_offset;
+    const unsigned tid = threadIdx.x;
+    if (type == 2) {
+        float amax = 0.0f;
+        for (size_t d = tid; d < dim; d += kThreads) amax = fmaxf(amax, fabsf(src[d]));
+        smax[tid] = amax;
+        __syncthreads();
+        for (unsigned s = kThreads / 2; s > 0; s >>= 1) {
+            if (tid < s) smax[tid] = fmaxf(smax[tid], smax[tid + s]);
+            __syncthreads();
+        }
+        const float am = smax[0];
+        const float scale = am > 0.0f ? am / 127.0f : 0.0f;
+        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        int8_t* out = (int8_t*)(base + row_index * dim);
+        for (size_t d = tid; d < dim; d += kThreads) {
+            const float q = rintf(src[d] * inv);
+            out[d] = (int8_t)(q < -127.0f ? -127 : q > 127.0f ? 127 : (int)q);
+        }
+        if (tid == 0) ((float*)(base + scale_off))[row_index] = scale;
+        __syncthreads();
+        return;
+    }
+    for (size_t d = tid; d < dim; d += kThreads) kv_store(base, row_index * dim + d, src[d], type == 1);
+}
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_write_types(void* kc, void* vc, const float* k, const float* v, const int* blocks, const int* slots,
+                                                                           unsigned heads, unsigned dim, int bt, int k_type, int v_type,
+                                                                           unsigned long long k_block_bytes, unsigned long long v_block_bytes,
+                                                                           unsigned long long k_scale_off, unsigned long long v_scale_off, unsigned rows) {
+    __shared__ float smax[kThreads];
+    const unsigned rh = blockIdx.x;
+    if (rh >= rows * heads) return;
+    const unsigned r = rh / heads, h = rh % heads;
+    const int blk = blocks[r], slot = slots[r];
+    const unsigned long long row_index = (unsigned long long)h * bt + slot;
+    kv_row_store_types(kc, (unsigned long long)blk * k_block_bytes, k_scale_off, row_index, dim, k_type, k + (unsigned long long)rh * dim, smax);
+    kv_row_store_types(vc, (unsigned long long)blk * v_block_bytes, v_scale_off, row_index, dim, v_type, v + (unsigned long long)rh * dim, smax);
+}
+
+__device__ inline const unsigned* slot_ids(const unsigned* ids, int r, int kvh, int heads_kv, int groups, int slots, unsigned shift);
+__device__ inline unsigned slot_token(const unsigned* row, unsigned shift, int t, int visible);
+
+// Dense (ids == null) or sparse attention over typed K/V blocks, one warp a (row, query head) with its lanes splitting the head width and an online softmax.
+// Head widths are multiples of 32 up to 256; k_type/v_type: 0 F32, 1 F16, 2 int8 with an F32 scale per (head, token) after the block's values.
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_attention_i8(const float* Q, float* O, const void* kc, const void* vc, const int* table,
+                                                                         const int* firsts, const int* ends, const int* starts, const unsigned* ids, int n_rows,
+                                                                         int n_head, int n_head_kv, int bt, int dim, float scale, int k_type, int v_type,
+                                                                         unsigned long long k_block_bytes, unsigned long long v_block_bytes,
+                                                                         unsigned long long k_scale_off, unsigned long long v_scale_off,
+                                                                         int slots_total, unsigned shift, int groups, int nsplit, int chunk, float* partials) {
+    const int warps = kThreads / 32, lane = threadIdx.x & 31;
+    const int job = blockIdx.x * warps + threadIdx.x / 32;
+    if (job >= n_rows * n_head * nsplit) return;
+    const int split = job % nsplit, job0 = job / nsplit;
+    const int r = job0 / n_head, h = job0 % n_head;
+    const int kvh = h / (n_head / n_head_kv), span = ends[r];
+    const int ecount = dim / 32, d0 = lane * ecount;
+    const unsigned long long qrow = ((unsigned long long)r * n_head + h) * dim;
+    float qv[8], acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        qv[e] = e < ecount ? Q[qrow + d0 + e] : 0.0f;
+        acc[e] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    const int total = ids ? slots_total : span;
+    const int slot0 = split * chunk, slot1 = min(total, slot0 + chunk);
+    if (span > 0 && slot0 < slot1) {
+        const int* blocks = table + firsts[r];
+        const unsigned* row_ids = ids ? slot_ids(ids, r, kvh, n_head_kv, groups, slots_total, shift) : nullptr;
+        const int begin = starts ? starts[r] : 0;
+        for (int slot = slot0; slot < slot1; ++slot) {
+            int t;
+            if (ids) {
+                const unsigned id = slot_token(row_ids, shift, slot, span);
+                if (id >= (unsigned)span || (starts && id < (unsigned)starts[r])) continue;
+                t = (int)id;
+            } else {
+                t = begin + slot;
+            }
+            const int blk = blocks[t / bt], pos = t % bt;
+            const unsigned long long vindex = (unsigned long long)kvh * bt + pos;
+            const char* kb = (const char*)kc + (unsigned long long)blk * k_block_bytes;
+            const char* vb = (const char*)vc + (unsigned long long)blk * v_block_bytes;
+            float kdot = 0.0f;
+            if (k_type == 2) {
+                const int8_t* kp = (const int8_t*)(kb + vindex * dim + d0);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) kdot = fmaf(qv[e], (float)kp[e], kdot);
+                kdot *= ((const float*)(kb + k_scale_off))[vindex];
+            } else if (k_type == 1) {
+                const __half* kp = (const __half*)(kb + (vindex * dim + d0) * 2);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) kdot = fmaf(qv[e], __half2float(kp[e]), kdot);
+            } else {
+                const float* kp = (const float*)(kb + (vindex * dim + d0) * 4);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) kdot = fmaf(qv[e], kp[e], kdot);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) kdot += shuffle_xor(kdot, o, 32);
+            const float sc = kdot * scale;
+            const bool gt = sc > m;
+            const float mn = gt ? sc : m;
+            const float ex = expf(gt ? (m - mn) : (sc - mn));
+            const float corr = gt ? ex : 1.0f, w = gt ? 1.0f : ex;
+            l = fmaf(l, corr, w);
+            const float vscale = v_type == 2 ? ((const float*)(vb + v_scale_off))[vindex] : 1.0f;
+            const float vw = w * vscale;
+            if (v_type == 2) {
+                const int8_t* vp = (const int8_t*)(vb + vindex * dim + d0);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) acc[e] = fmaf(vw, (float)vp[e], acc[e] * corr);
+            } else if (v_type == 1) {
+                const __half* vp = (const __half*)(vb + (vindex * dim + d0) * 2);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) acc[e] = fmaf(vw, __half2float(vp[e]), acc[e] * corr);
+            } else {
+                const float* vp = (const float*)(vb + (vindex * dim + d0) * 4);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) if (e < ecount) acc[e] = fmaf(vw, vp[e], acc[e] * corr);
+            }
+            m = mn;
+        }
+    }
+    if (nsplit == 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            if (e < ecount) O[qrow + d0 + e] = l > 0.0f ? acc[e] / l : 0.0f;
+    } else {
+        float* out = partials + ((unsigned long long)job0 * nsplit + split) * (dim + 2);
+        if (lane == 0) out[0] = m, out[1] = l;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) if (e < ecount) out[2 + d0 + e] = acc[e];
+    }
+}
+// Merge the int8 attention splits per (row, head), one warp each, in split order.
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_attention_i8_merge(const float* partials, float* O, int n_rows, int n_head, int nsplit, int dim) {
+    const int warps = kThreads / 32, lane = threadIdx.x & 31;
+    const int job = blockIdx.x * warps + threadIdx.x / 32;
+    if (job >= n_rows * n_head) return;
+    const int ecount = dim / 32, d0 = lane * ecount;
+    float m = -INFINITY, l = 0.0f, acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float* p = partials + ((unsigned long long)job * nsplit + s) * (dim + 2);
+        const float ms = p[0], ls = p[1];
+        if (!(ls > 0.0f)) continue;
+        const float mn = fmaxf(m, ms);
+        const float corr = m == -INFINITY ? 0.0f : expf(m - mn), w = expf(ms - mn);
+        l = fmaf(l, corr, ls * w);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) if (e < ecount) acc[e] = fmaf(p[2 + d0 + e], w, acc[e] * corr);
+        m = mn;
+    }
+    const unsigned long long qrow = ((unsigned long long)(job / n_head) * n_head + job % n_head) * dim;
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+        if (e < ecount) O[qrow + d0 + e] = l > 0.0f ? acc[e] / l : 0.0f;
+}
+
 // Q8_0 rows decoded exactly, a block of 32 int8 values after its f16 scale: the dot of one block's values with x, then times the scale, summed over blocks.
 __device__ inline float q8_0_block_dot(const unsigned char* block, const float* x) {
     const float d = rq::half_at(block);

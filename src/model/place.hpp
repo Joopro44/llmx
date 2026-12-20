@@ -276,9 +276,10 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
         std::vector<size_t> buffers, kv_buffers;
         // An entries layer takes its slots and its pooled rows, and saves nothing for a mark.
         if (keeps_kv(layer)) {
-            const size_t tokens = kv_tokens(plan, options), plane = backend::size_mul(tokens, backend::size_mul(kept.kv_heads, kept.head_dim));
+            const size_t tokens = kv_tokens(plan, options);
             kv_bytes = backend::size_mul(tokens, kv_bytes_per_position(kept, options, layer.kv_aux_floats()));
-            const size_t k = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_k)), v = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_v));
+            const size_t k = backend::kv_side_bytes(options.kv_k, tokens, kept.kv_heads, kept.head_dim);
+            const size_t v = backend::kv_side_bytes(options.kv_v, tokens, kept.kv_heads, kept.head_dim);
             for (size_t b : {k, v, kv_bytes - k - v})
                 if (b) kv_buffers.push_back(b);
         }

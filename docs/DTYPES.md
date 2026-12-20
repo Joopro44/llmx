@@ -121,7 +121,7 @@ Measured speeds for more models are in the [0.3.0 benchmark record](benchmarks/r
 | `int8` | Runs `f16` | Supported on devices that prefer the integer dot product, such as the MI50 | Supported | Supported |
 
 `--dtype` does not touch the rest of the pass: attention, norms, the routers of mixture-of-experts models and the recurrent state compute in F32 under every value.
-The KV cache stores `f16` by default, or `f32` with `--cache-type-k f32 --cache-type-v f32`, and reads back exactly what it stored.
+The KV cache stores `f16` by default, or `f32` or `int8` with `--cache-type-k` and `--cache-type-v`, and reads back exactly what it stored; `int8` keeps one signed byte per value and one F32 scale per (KV head, token) row, symmetric at `amax / 127`, with auxiliary planes in F32 (CPU and ROCm; Vulkan refuses it).
 
 ## What `int8` gives up
 
@@ -145,7 +145,7 @@ It is an opt-in with its own error budget against the reference; today it reache
 |---|---|---|
 | `--dtype T` | `auto` | Inputs of the matrix products: `auto`, `f16`, `bf16`, `f32` or `int8`. |
 | `--numerics WHICH` | `exact` | `exact` keeps the reference order of sums bit for bit; `relaxed` allows the reordered prompt kernels above. |
-| `--cache-type-k T`, `--cache-type-v T` | `f16` | Key and value cache: `f16` or `f32`; `native` where the model declares a format. |
+| `--cache-type-k T`, `--cache-type-v T` | `f16` | Key and value cache: `f16`, `f32` or `int8`; `native` where the model declares a format. |
 
 `serve` takes the same options; [CLI](CLI.md#precision) has the full table of what each value covers.
 
