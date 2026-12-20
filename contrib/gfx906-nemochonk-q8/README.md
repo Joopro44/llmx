@@ -8,12 +8,14 @@ text model.
 
 ## Files and sizes
 
-Downloaded under `/opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/`:
+Downloaded directly under `/opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/`
+(the wget list saves each file under its basename; set `MODEL_REL_DIR` if they
+sit in a subdirectory):
 
 | File | Bytes | Notes |
 | --- | ---: | --- |
-| `UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | 40 layers, BF16 trunk + MXFP4 experts |
-| `UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | 40 layers, BF16 trunk + MXFP4 experts |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,492,736 | MTP block; its private `token_embd`/`output` copies are unused |
 | `mmproj-BF16.gguf` or `mmproj-F16.gguf` | 3,375,479,264 / 3,339,516,384 | Pixtral tower, run on CPU |
 
@@ -80,6 +82,10 @@ the encoder on the embedding device instead of the CPU. Override `DTYPE`,
 `UBATCH`, `LAYER_SHARES`, `KV_TOKENS`, `CTX_SIZE`, `PORT` and
 `IMAGE_MAX_TOKENS` through the environment.
 
-The fork's CPU tests (`tests/run_tests.py --only cli`) and a Qwen3.8 end-to-end
-image run with `--mmproj-device cpu` pass; the NemoChonk model itself has not
-been run yet because the download is in progress.
+The fork's CPU tests (`tests/run_tests.py --only cli`) pass. The CPU vision
+path was checked end to end on the two cards with the existing Qwen3.8 model
+and its `mmproj-F16.gguf` (`generate --chat --image` and a `/v1/chat/completions`
+image request both answered, with the encoder not charged to the GPU fit), and
+the Pixtral encoder loaded and encoded a synthetic image from the real
+`mmproj-F16.gguf` header on the CPU backend. The NemoChonk Q8_K_XL model itself
+has not been run yet because its shards are still downloading.

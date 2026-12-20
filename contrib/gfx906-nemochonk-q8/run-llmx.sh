@@ -15,7 +15,7 @@
 #
 # Environment overrides:
 #   MODEL_HOST_DIR    host directory holding the Q8_K_XL shards (default /opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF)
-#   MODEL_REL_DIR     subdirectory of the shards (default UD-Q8_K_XL)
+#   MODEL_REL_DIR     optional subdirectory of the shards (default empty: files sit directly in MODEL_HOST_DIR)
 #   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_FILE       mmproj name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_DEVICE     auto or cpu (default cpu)
@@ -35,7 +35,7 @@
 set -euo pipefail
 
 MODEL_HOST_DIR="${MODEL_HOST_DIR:-/opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF}"
-MODEL_REL_DIR="${MODEL_REL_DIR:-UD-Q8_K_XL}"
+MODEL_REL_DIR="${MODEL_REL_DIR:-}"
 MODEL_FILE="${MODEL_FILE:-NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf}"
 MTP_FILE="${MTP_FILE:-}"
 MMPROJ_FILE="${MMPROJ_FILE:-}"
@@ -72,11 +72,12 @@ check_size() {
   [[ "$have" == "$want" ]] || die "$what has $have bytes, expected $want: download not finished?"
 }
 
-TARGET="${MODEL_HOST_DIR}/${MODEL_REL_DIR}/${MODEL_FILE}"
-SHARD2="${MODEL_HOST_DIR}/${MODEL_REL_DIR}/${MODEL_FILE/-00001-of-00002/-00002-of-00002}"
+HOST_SUB="${MODEL_REL_DIR:+${MODEL_REL_DIR}/}"
+TARGET="${MODEL_HOST_DIR}/${HOST_SUB}${MODEL_FILE}"
+SHARD2="${MODEL_HOST_DIR}/${HOST_SUB}${MODEL_FILE/-00001-of-00002/-00002-of-00002}"
 check_size "$TARGET" 49963182176 "target shard 1"
 check_size "$SHARD2" 8061577568 "target shard 2"
-MODEL_IN_CONTAINER="/models/${MODEL_REL_DIR}/${MODEL_FILE}"
+MODEL_IN_CONTAINER="/models/${HOST_SUB}${MODEL_FILE}"
 
 MTP_PATH=""
 if [[ "$MTP_FILE" == "off" ]]; then
