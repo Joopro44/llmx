@@ -404,6 +404,7 @@ The prompt is raw text unless `--chat` is given, which sends it as one user mess
 Each image is decoded, resized as the encoder's processor resizes it, encoded on the device of the model's embedding and placed among the prompt's positions as the model's own processor places it (docs/VISION.md, section 4).
 `--image-max-tokens N` bounds the tokens a resized image takes; how each encoder reads it, and what is refused, is in [VISION](VISION.md) (13. Images on the command line).
 `--mmproj-device cpu` runs the vision encoder on a CPU backend of its own at F32 instead of on the embedding device; the encoder is then not charged to the devices' memory fit, and its weights and buffers live in host memory.
+
 Stop matching retains the matching token in output, including any suffix within that token, as before.
 
 Generate and chat show model-loading percentages and processing/generating phases on stderr when it is a terminal, or when `--verbose` is set.
