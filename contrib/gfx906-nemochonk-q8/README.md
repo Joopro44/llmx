@@ -223,8 +223,8 @@ in 32 s and serves a text completion at 55.9 tok/s.
 
 Both KV sides are stored as signed bytes with one F32 scale per (KV head,
 token) row, cutting the value bytes in half; the F32 indexer keys stay F32.
-All runs below use the Q8_K_XL target, the Q8_0 MTP sidecar and the CPU
-vision encoder unless noted.
+All runs below use the Q8_K_XL target; `bench` and `serve` use the Q8_0 MTP
+sidecar and `serve` the CPU vision encoder unless noted.
 
 - Tensor parallel, `bench -p 512 -n 128 -r 2`: prompt 598.3 tok/s, MTP decode
   92.9 tok/s (forced plain 59.2 tok/s), against f16 KV's 617.2 / 117.9 / 64.2.
