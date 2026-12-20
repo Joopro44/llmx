@@ -50,6 +50,19 @@ are implemented in the GPU core.
   returns null after release and `payload_size` stays 0.
 - `nemochonk` reads the `[IMG]` token id from the vocabulary and sets
   `ModelPlan::text_position_images`, enabling image rows at text positions.
+- `nemochonk` runs the trunk and its MTP drafter on a tensor group
+  (`--tensor-width 2`): heads, GDP projections, dense/shared/routed experts,
+  the output head and the MTP block's sparse MQA and MoE split over the group;
+  the embedding table and the small indexer/router weights stay replicated.
+  A member's partial rows hold the latent MoE's routed latent (768) then its
+  shared update (3072); the group sum is closed by `Architecture::join`, and
+  the drafter's two sums report `Part::mixer` / `Part::ffn` from
+  `Model::draft_record`.
+- `--kv-host` (`-kh`, `ModelOptions::kv_host`) keeps the active KV cache's K, V
+  and auxiliary blocks in pinned host-visible memory the device streams in
+  place, charged to host memory instead of VRAM. The fit keeps the model
+  context as the server default; `--kv-tokens` and `--ctx-size` still bound
+  the pool and request. Default device-backed KV is unchanged.
 
 ## Build
 
@@ -79,17 +92,25 @@ contrib/gfx906-nemochonk-q8/run-llmx.sh bench -p 512 -n 128
 
 # Server on port 8090; images are encoded on the CPU
 contrib/gfx906-nemochonk-q8/run-llmx.sh serve
+
+# Tensor parallel over both cards (one tensor group, no layer split)
+TENSOR_WIDTH=2 contrib/gfx906-nemochonk-q8/run-llmx.sh bench -p 512 -n 128
+
+# Tensor parallel, 128k context and host-backed streaming KV cache
+KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=131072 KV_TOKENS=131200 UBATCH=256 \
+  contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 ```
 
-Defaults: `--layer-shares 21,19` with the MTP sidecar and `20,20` without it;
-`--dtype int8 --ubatch 512 --n-cpu-moe 0 --load-mode auto --kv-tokens 32768`
-for `generate`/`bench`; `serve` lets the fit size the KV pool with
-`--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`. If the MTP sidecar or an
-mmproj is present it is added automatically; set `MTP_FILE=off` or
-`MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts the encoder on the
-embedding device instead of the CPU. Override `DTYPE`, `UBATCH`, `LAYER_SHARES`,
-`KV_TOKENS`, `CTX_SIZE`, `MAX_SEQS`, `PASSES`, `PORT` and `IMAGE_MAX_TOKENS`
-through the environment.
+Defaults: `--layer-shares 21,19` with the MTP sidecar and `20,20` without it
+(ignored when `TENSOR_WIDTH=2`); `--dtype int8 --ubatch 512 --n-cpu-moe 0
+--load-mode auto --kv-tokens 32768` for `generate`/`bench`; `serve` lets the
+fit size the KV pool with `--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`.
+`KV_HOST=1` adds `--kv-host` and keeps the KV cache in pinned host memory.
+If the MTP sidecar or an mmproj is present it is added automatically; set
+`MTP_FILE=off` or `MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts
+the encoder on the embedding device instead of the CPU. Override `DTYPE`,
+`UBATCH`, `LAYER_SHARES`, `TENSOR_WIDTH`, `KV_HOST`, `KV_TOKENS`, `CTX_SIZE`,
+`MAX_SEQS`, `PASSES`, `PORT` and `IMAGE_MAX_TOKENS` through the environment.
 
 ## Measured on host `ai`
 
@@ -127,16 +148,60 @@ both just inside 31.78 GiB free. Without MTP, 20/20 gives 27.11 GiB weights +
 2.94 GiB cache + 1.71 GiB scratch per card.
 
 The full 1,048,576-token model context does not fit in VRAM with Q8_K_XL:
-the KV cache alone needs about 12 GiB (8 KiB/token K+V at f16 plus 4 KiB/token
-F32 indexer keys), while at most about 5.9 GiB of device memory remains for it
-without MTP. llmx has no active-sequence KV streaming or host/device KV
-offload; `--context-overflow shift` only drops the oldest chat turns at the
-context limit, and the host/disk tiers cache finished prefixes. The largest
-usable contexts on these cards are therefore 264,448 tokens with MTP and
-512,000 tokens without MTP.
+the KV cache alone needs about 12 GiB per member (8 KiB/token K+V at f16 plus
+4 KiB/token F32 indexer keys) and the recurrent state adds more, while only
+about 2.6 GiB of device memory remains for KV per card on a layer split (about
+2.4 GiB with MTP). The largest device-backed contexts on these cards are
+therefore 264,448 tokens with MTP and 512,000 tokens without MTP on a layer
+split.
 
 A 65,536-token prompt stress test with MTP at 21/19 (`bench -p 65536 -n 16`,
 KV 262144) passed: prefill 619.1 tok/s, decode 42.2 tok/s at depth 65,536.
+
+### Tensor parallel (`TENSOR_WIDTH=2`)
+
+One tensor group over both cards replaces the layer split. With `--dtype int8`
+and `--ubatch 512`, the fit reports 28.28 GiB weights per member without MTP
+(29.15 GiB with the Q8_0 MTP sidecar) and 31.71 GiB free per member.
+
+| Run (`bench -p 512 -n 128 -r 2`) | Layer split | Tensor group 2 |
+| --- | ---: | ---: |
+| Prompt, no MTP | 606.3 tok/s | 612.9 tok/s |
+| Decode, no MTP | 42.0 tok/s | **64.1 tok/s** (+53%) |
+| Prompt, Q8_0 MTP | 597.3 tok/s | 617.2 tok/s |
+| Decode, Q8_0 MTP | 73.0 tok/s | **117.9 tok/s** (+61%) |
+| Forced plain arm with MTP loaded | 43.2 tok/s | 64.2 tok/s |
+
+A 16,384-token prompt stress test with TP and MTP (`bench -p 16384 -n 16`,
+KV 32768) passed: prefill 581.9 tok/s, decode 52.9 tok/s at depth 16,384
+(forced plain 63.8 tok/s). A 131,072-token prompt with TP and MTP was started
+but its quadratic indexer prefill was still running after 15 minutes, so the
+128k context was tested through `serve` instead: with `TENSOR_WIDTH=2`,
+`CTX_SIZE=131072`, `KV_TOKENS=131200` and `UBATCH=256`, the fit was 29.15 GiB
+weights + 1.78 GiB cache + 0.67 GiB scratch of 31.73 GiB free per member, the
+server was ready in 18 s with `context_length: 131072`, a text completion
+decoded at 61.6 tok/s, and a pink-square image chat decoded at 62.1 tok/s
+(the vision encoder ran on the CPU and described the image).
+
+### Host-backed streaming KV cache (`KV_HOST=1`)
+
+With `--kv-host`, K/V/auxiliary blocks live in pinned host memory and the
+device streams them in place, so the KV pool is charged to host RAM instead of
+VRAM. On the tensor group with MTP and `KV_TOKENS=32768`, the fit becomes
+29.15 GiB weights + 0.05 GiB device cache + 0.87 GiB scratch per member and
+0.85 GiB host KV. `bench -p 512 -n 128` gives 595.7 tok/s prompt and
+105.4 tok/s MTP decode (forced plain 63.2 tok/s), about 3.5% and 10.6% below
+device-backed KV at depth 512.
+
+With `KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=131072 KV_TOKENS=131200` the server
+was ready in 16 s and decoded the same text and image requests at 61.0 and
+61.6 tok/s. With `KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=1048576` and no
+`--kv-tokens`, the fit holds the full 1,048,576-token context in 27.01 GiB of
+host KV (plus 0.05 GiB device cache and 1.59 GiB scratch per member), is ready
+in 32 s and serves a text completion at 55.9 tok/s. llmx has no int8 KV cache:
+`--dtype int8` rounds matrix-product activations, while the KV cache is f16 by
+default (f32 optional); `--kv-host` removes the VRAM limit instead of
+quantizing KV.
 
 ### Parallel requests (p4 / p8) and MTP
 

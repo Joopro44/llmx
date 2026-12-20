@@ -279,11 +279,15 @@ void plans_drafter() {
             const infer::TensorIndex index(views);
             infer::ModelPlan p = arch.plan(index);
             arch.plan_drafter(index, p);
-            require(p.drafter.has_value() && p.draft_first == 1 && !p.draft_groups && p.drafter->cache == infer::Cache::kv && p.drafter->kv_pool == 1,
-                    name + ": the drafter is not a KV block from position 1 off tensor groups");
+            require(p.drafter.has_value() && p.draft_first == 1 && p.draft_groups && p.drafter->cache == infer::Cache::kv && p.drafter->kv_pool == 1,
+                    name + ": the drafter is not a KV block from position 1 on a tensor group");
             const infer::LayerPlan& d = *p.drafter;
             require(bool(d.kind & infer::nemochonk::mtp_shortcut) == cut, name + ": the drafter's shortcut does not follow ffn_pre_exp_norm");
             require(lists(d, backend::Op::logit_bias_routing) == flash && lists(d, backend::Op::attention_first), name + ": the drafter's ops");
+            for (uint16_t id : {infer::nemochonk::attn_q, infer::nemochonk::attn_output, infer::nemochonk::ffn_up_exps, infer::nemochonk::ffn_down_exps}) {
+                const auto at = std::find_if(d.roles.begin(), d.roles.end(), [&](const infer::Role& r) { return r.id == id; });
+                require(at != d.roles.end() && at->shard.axis != infer::Axis::none, name + ": drafter role " + std::to_string(id) + " does not split over a tensor group");
+            }
             std::set<std::string> seen;
             for (const infer::Role& role : d.roles) {
                 require(role.part == infer::Part::draft, name + ": drafter role off the draft part " + role.name);
