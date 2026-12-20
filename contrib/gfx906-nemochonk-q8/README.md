@@ -259,6 +259,42 @@ the Q8_K_XL target with the MTP sidecar and CPU vision encoder disabled
   and f32. Mixed int8/f16 sides also run (12,800 bytes) through the generic
   int8 kernel.
 
+### 1M context with 16k resident KV, 4 parallel requests, no MTP or vision
+
+`CTX_SIZE=1048576` sets the model's 1M context; `KV_TOKENS=16384` keeps the
+KV pool at 16k resident tokens; `MAX_SEQS=4` serves four requests at once:
+
+```sh
+TENSOR_WIDTH=2 MTP_FILE=off MMPROJ_FILE=off KV_TYPE=int8 \
+  CTX_SIZE=1048576 KV_TOKENS=16384 MAX_SEQS=4 \
+  contrib/gfx906-nemochonk-q8/run-llmx.sh serve
+```
+
+With int8 KV and no MTP or vision, the fit is 28.28 GiB weights, 0.22 GiB
+cache and 0.77 GiB activations/scratch per member; `/v1/health` reports
+`context_tokens: 1048576`, `request_tokens: 16384`, `kv_tokens: 16384`.
+Four concurrent 128-token completions from ~90-token prompts complete in
+4.31 s (512 tokens): **aggregate decode 139.2 tok/s** (completion tokens over
+the longest request's decode time), sum of per-request decode rates
+150.1 tok/s, wall including prefill 118.9 tok/s; `drafted: 0`.
+`bench -p 512 -n 128 -r 1 -sq 4` reports `x4 tg-forced-batched128 161.6 tok/s`.
+
+A KV resident sweep with the same settings (MTP/vision off, 90-token prompts,
+128 generated tokens, aggregate decode tok/s):
+
+| KV_TOKENS | p1 | p2 | p4 | p8 |
+| ---: | ---: | ---: | ---: | ---: |
+| 8192 | 65.8 | 88.7 | 139.5 | 177.5 |
+| **16384** | 64.5 | 88.2 | **139.2** | 178.2 |
+| 32768 | 64.4 | 88.0 | 139.1 | 177.8 |
+| 65536 | 64.5 | 88.0 | 139.4 | 178.1 |
+
+At these short prompts the KV size does not change decode speed; 16384 keeps
+the pool small while leaving room for longer histories. Longer prompts add
+prefill time and sparse-attention work: with ~167-token prompts the p4 sum of
+per-request decode rates is 144.5 tok/s, and with ~487-token prompts 132.8
+tok/s, still above 120.
+
 ### Parallel requests (p4 / p8) and MTP
 
 `serve` with `MAX_SEQS=4` (`CTX_SIZE=32768`) and `MAX_SEQS=8` (`CTX_SIZE=16384`),
