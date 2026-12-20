@@ -16,8 +16,14 @@ sit in a subdirectory):
 | --- | ---: | --- |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | 40 layers, BF16 trunk + MXFP4 experts |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | 49,524,185,280 | optional smaller target: Q8_0 trunk + MXFP4 experts |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | 3,858,659,584 | remainder |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,492,736 | MTP block; its private `token_embd`/`output` copies are unused |
 | `mmproj-BF16.gguf` or `mmproj-F16.gguf` | 3,375,479,264 / 3,339,516,384 | Pixtral tower, run on CPU |
+
+`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
+selects the Q4_K_XL target; the launcher checks either target's two shard
+sizes and uses the same MTP sidecar and mmproj.
 
 The target is 54.02 GiB of weights (embedding + output head 3.00 GiB, 40 layers
 51.02 GiB). The MTP block adds about 1.68 GiB once its duplicate globals are
@@ -344,6 +350,41 @@ with the same model and `KV_HOST=1`: `bench -p 512` 945 tok/s and `-p 4096`
 128-output tile and 600/540 exact; at 64k `pp4096` p4 is 564 tok/s (28.9 s)
 against exact 414 tok/s (40.1 s). Greedy outputs at depth 0 and 4k match the
 previous relaxed build; the default exact path is unchanged.
+
+### UD-Q4_K_XL target
+
+`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
+runs the smaller target: Q8_0 trunk and embedding/head with the same MXFP4
+routed experts, 25.86 GiB weights per member in the TP2 full-1M host-KV setup
+(0.25 GiB cache, 2.84 GiB scratch, 31.70 GiB free), leaving about 2.75 GiB of
+fit headroom (~3 GiB free per card by `rocm-smi`). With the Q8_0 MTP sidecar
+it is 26.72 GiB weights, 0.45 GiB cache and 3.19 GiB scratch, so MTP fits at
+`UBATCH=512`, `MAX_SEQS=8`, 8 state checkpoints and the full 1M context
+(~1.35 GiB fit headroom, ~1.66 GiB free per card).
+
+Same benchmark setup as above (chat route, shared base document, no MTP or
+vision), Q4_K_XL against Q8_K_XL:
+
+| Workload | Depth | Q4_K_XL p4 | Q8_K_XL p4 | Q4_K_XL p8 | Q8_K_XL p8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tg512` decode (tok/s) | 0 | **213.7** | 154.2 | **314.1** | 215.8 |
+| | 16k | **145.0** | 116.5 | **230.5** | 174.0 |
+| | 64k | **102.8** | 87.1 | **173.5** | 137.5 |
+| `pp4096` prefill (tok/s) | 0 | **1124.5** | 547.6 | **1111.3** | 543.4 |
+| | 16k | **904.3** | 491.4 | **835.5** | 482.9 |
+| | 64k | **687.0** | 414.1 | **675.1** | 407.8 |
+
+The 64k prompt warm-up also drops from ~141 s to ~80 s (833 tok/s). The Q8_0
+trunk weights take the int8-dot paths instead of the exact BF16/F32 staged
+matmuls, which is where the prefill gain comes from.
+
+With the Q8_0 MTP sidecar on the same full-1M setup, 128-token completions:
+p4 depth 0 is 215.1 tok/s aggregate against 213.7 without MTP (drafted 366,
+kept 253), p8 depth 0 298.8 against 314.1 (drafted 27, kept 23); at depth 64k
+p4 is 96.4 against 102.8 (drafted 38, kept 26) and p8 149.4 against 173.5
+(drafted 31, kept 29). MTP therefore fits comfortably with Q4_K_XL but does
+not raise aggregate throughput at p4/p8; keep `MTP_FILE=off` for parallel
+serving and use MTP for single-stream chat.
 
 ### Parallel requests (p4 / p8) and MTP
 

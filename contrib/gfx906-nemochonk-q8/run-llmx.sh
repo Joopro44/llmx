@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run llmx on the two 32 GB gfx906 cards of host `ai` with
-# unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF UD-Q8_K_XL, its Q8_0 MTP
-# sidecar and the Pixtral mmproj on the CPU.
+# unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF UD-Q8_K_XL or UD-Q4_K_XL, its
+# Q8_0 MTP sidecar and the Pixtral mmproj on the CPU.
 #
 # The two 32 GB cards are HIP devices 1 and 3 (rocm-smi GPU[1], GPU[3]).
 # The running Strata container uses them; this wrapper stops it while llmx
@@ -14,7 +14,8 @@
 #   run-llmx.sh raw <llmx command and arguments...>
 #
 # Environment overrides:
-#   MODEL_HOST_DIR    host directory holding the Q8_K_XL shards (default /opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+#   MODEL_HOST_DIR    host directory holding the Q8_K_XL / Q4_K_XL shards (default /opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+#   MODEL_FILE        target shard 1 name (default UD-Q8_K_XL; set UD-Q4_K_XL for the smaller target)
 #   MODEL_REL_DIR     optional subdirectory of the shards (default empty: files sit directly in MODEL_HOST_DIR)
 #   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_FILE       mmproj name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
@@ -80,8 +81,13 @@ check_size() {
 HOST_SUB="${MODEL_REL_DIR:+${MODEL_REL_DIR}/}"
 TARGET="${MODEL_HOST_DIR}/${HOST_SUB}${MODEL_FILE}"
 SHARD2="${MODEL_HOST_DIR}/${HOST_SUB}${MODEL_FILE/-00001-of-00002/-00002-of-00002}"
-check_size "$TARGET" 49963182176 "target shard 1"
-check_size "$SHARD2" 8061577568 "target shard 2"
+case "$MODEL_FILE" in
+  *UD-Q8_K_XL*) SHARD1_BYTES=49963182176; SHARD2_BYTES=8061577568 ;;
+  *UD-Q4_K_XL*) SHARD1_BYTES=49524185280; SHARD2_BYTES=3858659584 ;;
+  *) die "MODEL_FILE=$MODEL_FILE: expected an UD-Q8_K_XL or UD-Q4_K_XL two-shard target" ;;
+esac
+check_size "$TARGET" "$SHARD1_BYTES" "target shard 1"
+check_size "$SHARD2" "$SHARD2_BYTES" "target shard 2"
 MODEL_IN_CONTAINER="/models/${HOST_SUB}${MODEL_FILE}"
 
 MTP_PATH=""
