@@ -99,10 +99,12 @@ NemoChonk-Nano UD-Q8_K_XL, 2x32 GB gfx906, `--layer-shares 20,20`,
 - Text only (KV 32768): rocm:0 27.11 GiB weights, 0.23 GiB cache, 0.84 GiB
   scratch; rocm:1 30.30 GiB weights, 0.28 GiB cache, 0.84 GiB scratch;
   5-token prompt 60.3 tok/s, 32-token decode 44.8 tok/s.
-- With the Q8_0 MTP sidecar: 5-token prompt 61.1 tok/s, 64-token decode
-  45.6 tok/s on that prompt (drafts kept 2/4, 1/4, 1/4); the reply matches
-  plain decoding.
-- `serve` with MTP and CPU vision: fit `kv_tokens: 69632`,
+- `bench -p 512 -n 128` without MTP: prompt 606.3 tok/s, decode 42.0 tok/s.
+- With the Q8_0 MTP sidecar: `bench -p 512 -n 128` prompt 597.3 tok/s,
+  decode **73.0 tok/s** (+74% over plain; the forced plain arm in the same run
+  reads 43.2 tok/s). On a 5-token prompt MTP accepts fewer drafts (2/4, 1/4,
+  1/4) and decodes at 45.6 tok/s, still matching plain text.
+- `serve` with MTP and CPU vision: ready in 18 s, fit `kv_tokens: 69632`,
   `request_tokens: 32768`; the CPU vision encoder opened in 3.2 s; a
   134-token image chat prompt answered "A solid pink square." at 61.6 tok/s
   (MTP kept 18/25 drafts); a text completion decoded at 44.6 tok/s.
