@@ -92,7 +92,7 @@ the encoder on the embedding device instead of the CPU. Override `DTYPE`,
 
 ## Measured on host `ai`
 
-NemoChonk-Nano UD-Q8_K_XL, 2×32 GB gfx906, `--layer-shares 20,20`,
+NemoChonk-Nano UD-Q8_K_XL, 2x32 GB gfx906, `--layer-shares 20,20`,
 `--dtype int8`, `--ubatch 512`, `--load-mode auto`, Q8_0 MTP sidecar and
 `mmproj-F16.gguf` with `--mmproj-device cpu`:
 
