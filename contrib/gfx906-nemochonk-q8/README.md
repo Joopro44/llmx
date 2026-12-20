@@ -65,12 +65,15 @@ are implemented in the GPU core.
   the pool and request. Default device-backed KV is unchanged.
 - `--cache-type-k int8` / `--cache-type-v int8`: symmetric int8 KV storage with
   one F32 scale per (KV head, token) row (`scale = amax / 127`), dequantized
-  in F32 attention arithmetic. Implemented on the CPU and ROCm backends (the
+  in F32 attention arithmetic. Implemented on the CPU and ROCm backends: the
   generic int8 write and attention kernels cover dense and sparse attention,
-  mixed K/V types, tensor groups and host-backed blocks); Vulkan refuses it by
-  name and native-format models refuse it in `settle_cache`. The per-row scales
-  add 4 bytes per 128-wide head row, so an int8 side is about 0.53x an f16
-  side for NemoChonk (128-wide heads).
+  mixed K/V types, tensor groups and host-backed blocks, and 256-wide sparse
+  attention over int8 K and V takes grouped phased kernels
+  (`llmx_sparse_attention_i8_phased`, `_g2`, `_g4`, `_g8`) that reuse each
+  selected row across up to 8 query heads and read its scale once per slot.
+  Vulkan refuses int8 by name and native-format models refuse it in
+  `settle_cache`. The per-row scales add 4 bytes per head row, so an int8 side
+  is about 0.53x an f16 side for NemoChonk (256-wide heads).
 
 ## Build
 
@@ -223,31 +226,38 @@ in 32 s and serves a text completion at 55.9 tok/s.
 
 Both KV sides are stored as signed bytes with one F32 scale per (KV head,
 token) row, cutting the value bytes in half; the F32 indexer keys stay F32.
-All runs below use the Q8_K_XL target; `bench` and `serve` use the Q8_0 MTP
-sidecar and `serve` the CPU vision encoder unless noted.
+Sparse attention over 256-wide int8 K and V takes the phased builds in
+`kernels/f32.gpu` (`llmx_sparse_attention_i8_phased`, `_g2`, `_g4`, `_g8`),
+which reuse each selected K/V row across up to 8 query heads of its KV head
+and load each row scale once per slot into shared memory; other shapes and
+mixed sides use the generic int8 attention kernel. Measurements below use
+the Q8_K_XL target with the MTP sidecar and CPU vision encoder disabled
+(`MTP_FILE=off MMPROJ_FILE=off`).
 
-- Tensor parallel, `bench -p 512 -n 128 -r 2`: prompt 598.3 tok/s, MTP decode
-  92.9 tok/s (forced plain 59.2 tok/s), against f16 KV's 617.2 / 117.9 / 64.2.
-  Prompt speed is unchanged; the generic int8 attention kernel is about 21%
-  slower per decoded token than the f16 tile kernels.
-- Perplexity on a 1,452-token technical excerpt (`--dtype int8`,
-  `TENSOR_WIDTH=2`, `-c 2048`): 12.2922 with f16 KV and 12.2932 with int8 KV
-  (+0.0010). Greedy text for "The capital of France is" and the short prompts
-  tested matched the f16 KV output.
+- Tensor parallel, `bench -p 512 -n 128 -r 2`: prompt 614.2 tok/s and decode
+  63.94 tok/s with int8 KV, against f16 KV's 617.5 and 64.10 tok/s (within
+  0.5% prompt and 0.25% decode). In the profile, the prefill's
+  `llmx_sparse_attention_i8_g8_phased` is 11.7 ms of 848 ms device time
+  (1.4%, f16 10.7 ms), and decode attention plus merge is 0.67 ms of 65.3 ms
+  (1.0%, f16 0.66 ms). The remaining cost is BF16 matmul (66% prefill, 33%
+  decode), not attention.
+- Perplexity on a 1,452-token technical excerpt (no drafter, `--dtype int8`,
+  `TENSOR_WIDTH=2`, `-c 2048`): 12.2922 with f16 KV and 12.2894 with int8 KV.
+  Greedy text for "The capital of France is" matched the f16 output, and
+  eight concurrent requests at `MAX_SEQS=8` matched the solo output.
 - `serve` with `TENSOR_WIDTH=2 CTX_SIZE=131072 KV_TOKENS=131200 UBATCH=256`
-  and device-backed int8 KV: fit cache drops from 1.78 to 1.22 GiB per member;
-  ready in 16 s, text completion 60.7 tok/s and pink-square image chat
-  59.7 tok/s (MTP kept 3 of 10 drafts for the text and 3 of 6 for the image).
-- `serve` with `KV_HOST=1 KV_TYPE=int8` at 128k: 2.28 GiB host KV+staging,
-  0.05 GiB device cache, ready in 34 s, text 60.2 tok/s and image chat
-  57.7 tok/s. With `CTX_SIZE=1048576` and no `--kv-tokens`, the full 1M
+  and device-backed int8 KV: fit cache 1.06 GiB per member (no MTP weights),
+  ready in 10 s, text completion 63.9 tok/s.
+- `KV_HOST=1 KV_TYPE=int8` at 128k: 2.28 GiB host KV+staging and 0.05 GiB
+  device cache; at `CTX_SIZE=1048576` with no `--kv-tokens`, the full 1M
   context fits in 18.15 GiB of host KV+staging (down from 27.01 GiB with f16
-  KV), is ready in 42 s and serves a text completion at 54.6 tok/s.
+  KV). Host-backed blocks use the same int8 layout and phased kernel; a
+  5-token prompt with `KV_HOST=1 KV_TYPE=int8` matched the device-backed
+  output.
 - Dense ROCm smoke test on a tiny F32 model with 32-wide heads: int8/int8 KV
   allocates 9,216 bytes against 16,384 for f16/f16, and greedy ids match f16
-  and f32. Mixed int8/f16 sides also run (12,800 bytes).
-- `--kv-host` with int8 KV and MTP also runs; host-backed blocks use the same
-  int8 layout and generic attention kernel.
+  and f32. Mixed int8/f16 sides also run (12,800 bytes) through the generic
+  int8 kernel.
 
 ### Parallel requests (p4 / p8) and MTP
 

@@ -4962,6 +4962,29 @@ public:
         float scale = 1.0f / std::sqrt((float)head_dim);
         if (typed) {
             if (head_dim % 32 || head_dim > 256) throw std::runtime_error(Api::prefix + "int8 KV cache attention needs a head width up to 256 in multiples of 32");
+            // Sparse attention over 256-wide int8 K and V takes the phased builds, which read each selected row once for up to 8 heads.
+            const size_t ids_per = sparse_split_ids(slots);
+            if (head_dim == 256 && s.k_type() == KVType::i8 && s.v_type() == KVType::i8 && !has_first && ids_per <= kThreads && dev_.profile.sparse_phased) {
+                const int chunk = (int)ids_per, nsplit = (int)((slots + ids_per - 1) / ids_per);
+                if (nsplit > 1) {
+                    const size_t need = attention_parts_bytes(rows, (size_t)n_head, (size_t)nsplit, (size_t)head_dim);
+                    if (!parts_ || parts_->size() < need) parts_ = alloc(need, Memory::device);
+                }
+                float* pp = nsplit > 1 ? (float*)as_gpu<Api>(*parts_).data() : nullptr;
+                const size_t units = size_t(dev_.caps.compute_units), heads = rows * size_t(n_head);
+                const auto fills = [&](int g, size_t per_unit) { return ratio % g == 0 && heads / size_t(g) * size_t(nsplit) >= per_unit * units; };
+                const int hb = fills(8, 2 * kSparsePhasedFill) ? 8 : fills(4, kSparsePhasedFill) ? 4 : fills(2, kSparsePhasedFill) ? 2 : 1;
+                const Kernel k = hb == 8 ? kSparseI8G8Phased : hb == 4 ? kSparseI8G4Phased : hb == 2 ? kSparseI8G2Phased : kSparseI8Phased;
+                const Args args(q, o, kc, vc, tp, fp, ep, n_head, n_head_kv, bt, scale, nsplit, chunk, pp, idp, stride, shift, ng,
+                                (unsigned long long)s.k_block_bytes(layer), (unsigned long long)s.v_block_bytes(layer),
+                                (unsigned long long)s.k_scale_offset(layer), (unsigned long long)s.v_scale_offset(layer));
+                launch(k, (unsigned)(rows * (size_t)(n_head / hb) * (size_t)nsplit), 1, args);
+                if (nsplit > 1) {
+                    const Args merge(pp, o, n_head, nsplit);
+                    launch(kSparseVecMerge256, (unsigned)(rows * (size_t)n_head), 1, merge);
+                }
+                return false;
+            }
             const auto code = [](KVType type) { return type == KVType::i8 ? 2 : type == KVType::f16 ? 1 : 0; };
             const size_t nsplit = typed_attention_splits(rows, (size_t)n_head, slots), chunk = (slots + nsplit - 1) / nsplit;
             if (nsplit > 1) {
