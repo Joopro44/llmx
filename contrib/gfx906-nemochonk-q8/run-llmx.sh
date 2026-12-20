@@ -21,7 +21,7 @@
 #   MMPROJ_DEVICE     auto or cpu (default cpu)
 #   LLMX_IMAGE        runtime image with the fork binary (default llmx-gfx906:local)
 #   STRATA_CONTAINER  container to stop while llmx runs
-#   LAYER_SHARES      layers per card (default 20,20)
+#   LAYER_SHARES      layers per card (default 21,19 with MTP, 20,20 without)
 #   DTYPE             default int8
 #   KV_TOKENS         generate/bench default 32768; serve auto-fits unless set
 #   UBATCH            default 512
@@ -29,6 +29,8 @@
 #   TENSOR_WIDTH     default 1; nemochonk refuses tensor groups
 #   PORT             default 8090 (serve)
 #   CTX_SIZE         serve default 32768
+#   MAX_SEQS         serve requests served at once (default 1)
+#   PASSES           serve batches in flight (default: fit)
 #   IMAGE_MAX_TOKENS optional --image-max-tokens for the CPU vision encoder
 
 set -euo pipefail
@@ -44,7 +46,6 @@ LLMX_IMAGE="${LLMX_IMAGE:-llmx-gfx906:local}"
 STRATA_CONTAINER="${STRATA_CONTAINER:-strata-gfx906}"
 GPU_HIP_IDS="${GPU_HIP_IDS:-1,3}"
 
-LAYER_SHARES="${LAYER_SHARES:-20,20}"
 DTYPE="${DTYPE:-int8}"
 KV_TOKENS="${KV_TOKENS:-}"
 KV_DEFAULT="${KV_DEFAULT:-32768}"
@@ -55,6 +56,8 @@ LOAD_MODE="${LOAD_MODE:-auto}"
 PORT="${PORT:-8090}"
 CTX_SIZE="${CTX_SIZE:-32768}"
 HOST_CACHE="${HOST_CACHE:-8g}"
+MAX_SEQS="${MAX_SEQS:-1}"
+PASSES="${PASSES:-}"
 IMAGE_MAX_TOKENS="${IMAGE_MAX_TOKENS:-}"
 
 die() { echo "run-llmx: $*" >&2; exit 1; }
@@ -86,6 +89,10 @@ elif [[ -n "$MTP_FILE" ]]; then
 elif [[ -f "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" ]]; then
   check_size "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" 3530492736 "MTP sidecar"
   MTP_PATH="/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+fi
+# With the MTP block on card 1, 21/19 balances the two cards and more than triples the fitted KV pool.
+if [[ -z "${LAYER_SHARES:-}" ]]; then
+  if [[ -n "$MTP_PATH" ]]; then LAYER_SHARES="21,19"; else LAYER_SHARES="20,20"; fi
 fi
 
 MMPROJ_PATH=""
@@ -213,10 +220,12 @@ case "$cmd" in
     if [[ -n "$KV_TOKENS" ]]; then
       kv=(--kv-tokens "$KV_TOKENS")
     fi
+    extra=()
+    if [[ -n "$PASSES" ]]; then extra=(--passes "$PASSES"); fi
     run_llmx serve "$MODEL_IN_CONTAINER" \
-      "${COMMON[@]}" "${MMPROJ_ARGS[@]}" "${kv[@]}" \
+      "${COMMON[@]}" "${MMPROJ_ARGS[@]}" "${kv[@]}" "${extra[@]}" \
       --host 0.0.0.0 --port "$PORT" --no-auth \
-      --ctx-size "$CTX_SIZE" --max-seqs 1 --state-checkpoints 0 \
+      --ctx-size "$CTX_SIZE" --max-seqs "$MAX_SEQS" --state-checkpoints 0 \
       --host-cache-bytes "$HOST_CACHE" "$@"
     ;;
   raw)

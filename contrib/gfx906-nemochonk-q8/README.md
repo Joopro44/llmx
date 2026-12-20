@@ -81,14 +81,15 @@ contrib/gfx906-nemochonk-q8/run-llmx.sh bench -p 512 -n 128
 contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 ```
 
-Defaults: `--layer-shares 20,20 --dtype int8 --ubatch 512 --n-cpu-moe 0
---load-mode auto --kv-tokens 32768` for `generate`/`bench`; `serve` lets the
-fit size the KV pool with `--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`.
-If the MTP sidecar or an mmproj is present it is added automatically; set
-`MTP_FILE=off` or `MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts
-the encoder on the embedding device instead of the CPU. Override `DTYPE`,
-`UBATCH`, `LAYER_SHARES`, `KV_TOKENS`, `CTX_SIZE`, `PORT` and
-`IMAGE_MAX_TOKENS` through the environment.
+Defaults: `--layer-shares 21,19` with the MTP sidecar and `20,20` without it;
+`--dtype int8 --ubatch 512 --n-cpu-moe 0 --load-mode auto --kv-tokens 32768`
+for `generate`/`bench`; `serve` lets the fit size the KV pool with
+`--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`. If the MTP sidecar or an
+mmproj is present it is added automatically; set `MTP_FILE=off` or
+`MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts the encoder on the
+embedding device instead of the CPU. Override `DTYPE`, `UBATCH`, `LAYER_SHARES`,
+`KV_TOKENS`, `CTX_SIZE`, `MAX_SEQS`, `PASSES`, `PORT` and `IMAGE_MAX_TOKENS`
+through the environment.
 
 ## Measured on host `ai`
 
@@ -104,10 +105,55 @@ NemoChonk-Nano UD-Q8_K_XL, 2x32 GB gfx906, `--layer-shares 20,20`,
   decode **73.0 tok/s** (+74% over plain; the forced plain arm in the same run
   reads 43.2 tok/s). On a 5-token prompt MTP accepts fewer drafts (2/4, 1/4,
   1/4) and decodes at 45.6 tok/s, still matching plain text.
-- `serve` with MTP and CPU vision: ready in 18 s, fit `kv_tokens: 69632`,
-  `request_tokens: 32768`; the CPU vision encoder opened in 3.2 s; a
+- `serve` with MTP and CPU vision: ready in 18 s, fit `kv_tokens: 69632` at
+  20/20, `request_tokens: 32768`; the CPU vision encoder opened in 3.2 s; a
   134-token image chat prompt answered "A solid pink square." at 61.6 tok/s
   (MTP kept 18/25 drafts); a text completion decoded at 44.6 tok/s.
+
+### Split, KV pool and long context
+
+The layer shares decide how much KV room the fit leaves:
+
+| Split / MTP | rocm:0 weights | rocm:1 weights | KV pool | Request limit at `--ctx-size 1m` |
+| --- | ---: | ---: | ---: | ---: |
+| 20/20 with MTP | 27.11 GiB | 30.30 GiB | 69,632 | 69,632 |
+| **21/19 with MTP (default)** | 28.89 GiB | 28.52 GiB | **264,448** | **264,448** |
+| 21/19 without MTP | 28.89 GiB | 25.34 GiB | 278,528 | 278,528 |
+| **20/20 without MTP** | 27.11 GiB | 27.11 GiB | **512,000** | **512,000** |
+
+At 21/19 with MTP the fit is rocm:0 28.89 GiB weights + 1.57 GiB cache +
+1.30 GiB scratch, rocm:1 28.52 GiB weights + 1.94 GiB cache + 1.31 GiB scratch,
+both just inside 31.78 GiB free. Without MTP, 20/20 gives 27.11 GiB weights +
+2.94 GiB cache + 1.71 GiB scratch per card.
+
+The full 1,048,576-token model context does not fit in VRAM with Q8_K_XL:
+the KV cache alone needs about 12 GiB (8 KiB/token K+V at f16 plus 4 KiB/token
+F32 indexer keys), while at most about 5.9 GiB of device memory remains for it
+without MTP. llmx has no active-sequence KV streaming or host/device KV
+offload; `--context-overflow shift` only drops the oldest chat turns at the
+context limit, and the host/disk tiers cache finished prefixes. The largest
+usable contexts on these cards are therefore 264,448 tokens with MTP and
+512,000 tokens without MTP.
+
+A 65,536-token prompt stress test with MTP at 21/19 (`bench -p 65536 -n 16`,
+KV 262144) passed: prefill 619.1 tok/s, decode 42.2 tok/s at depth 65,536.
+
+### Parallel requests (p4 / p8) and MTP
+
+`serve` with `MAX_SEQS=4` (`CTX_SIZE=32768`) and `MAX_SEQS=8` (`CTX_SIZE=16384`),
+8 concurrent completions of 128 tokens each from ~245-token prompts:
+
+| Requests | MTP / split | KV pool | Aggregate decode | Per-request median | Drafts kept |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | MTP, 21/19 | 241,984 | 78.2 tok/s | 26.3 tok/s | 17/17 |
+| 4 | off, 20/20 | 503,424 | 75.5 tok/s | 25.8 tok/s | - |
+| 8 | MTP, 21/19 | 213,952 | 104.7 tok/s | 19.6 tok/s | 34/34 |
+| 8 | off, 20/20 | 491,456 | 104.3 tok/s | 18.8 tok/s | - |
+
+MTP is a large win for one stream (73.0 against 42.0 tok/s decode) and a small
+win at p4 (+3.5% aggregate), but at p8 it is level with plain decoding while
+halving the KV pool. Use MTP for single-stream chat and disable it
+(`MTP_FILE=off`) when many parallel requests or the largest context matter.
 
 The fork's CPU tests (`tests/run_tests.py --only cli,docs`) and the native
 `gguf-shards`, `model-validation`, `load-progress` and `arch-nemochonk`
