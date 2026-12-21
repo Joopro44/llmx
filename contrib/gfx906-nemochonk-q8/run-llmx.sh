@@ -17,22 +17,24 @@
 #   MODEL_HOST_DIR    host directory holding the Q8_K_XL / Q4_K_XL shards (default /opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 #   MODEL_FILE        target shard 1 name (default UD-Q4_K_XL; set UD-Q8_K_XL for the larger target)
 #   MODEL_REL_DIR     optional subdirectory of the shards (default empty: files sit directly in MODEL_HOST_DIR)
-#   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
+#   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR ("off": none (default), "auto": auto-detect)
 #   MMPROJ_FILE       mmproj name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_DEVICE     auto or cpu (default cpu)
 #   LLMX_IMAGE        runtime image with the fork binary (default llmx-gfx906:local)
 #   STRATA_CONTAINER  container to stop while llmx runs
 #   LAYER_SHARES      layers per card (default 21,19 with MTP, 20,20 without)
 #   DTYPE             default int8
-#   KV_TOKENS         generate/bench default 32768; serve auto-fits unless set
+#   KV_TOKENS         generate/bench default 32768; serve override of SERVE_KV_TOKENS
+#   SERVE_KV_TOKENS   serve KV pool (default 4194304 = 8 chats x 512k)
 #   UBATCH            default 512
 #   N_CPU_MOE        default 0; set 1.. to move the first N layers' experts to RAM
-#   TENSOR_WIDTH     default 1 (layer split); 2 runs one tensor group over both cards (LAYER_SHARES is then ignored)
-#   KV_HOST          default 0; 1 keeps the active KV cache in pinned host memory (--kv-host)
-#   KV_TYPE          default empty (llmx f16); set int8, f32 or native for both --cache-type-k and --cache-type-v
+#   TENSOR_WIDTH     default 2 (one tensor group over both cards); 1 uses layer split
+#   KV_HOST          default 1; keeps the active KV cache in pinned host memory (--kv-host)
+#   KV_TYPE          default int8; set f16, f32 or native for both --cache-type-k and --cache-type-v
 #   PORT             default 8090 (serve)
-#   CTX_SIZE         serve default 32768
-#   MAX_SEQS         serve requests served at once (default 1)
+#   CTX_SIZE         serve default 524288 (512k per chat)
+#   MAX_SEQS         serve requests served at once (default 8)
+#   STATE_CHECKPOINTS serve recurrent-state checkpoints (default 32)
 #   PASSES           serve batches in flight (default: fit)
 #   IMAGE_MAX_TOKENS optional --image-max-tokens for the CPU vision encoder
 
@@ -41,7 +43,7 @@ set -euo pipefail
 MODEL_HOST_DIR="${MODEL_HOST_DIR:-/opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF}"
 MODEL_REL_DIR="${MODEL_REL_DIR:-}"
 MODEL_FILE="${MODEL_FILE:-NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
-MTP_FILE="${MTP_FILE:-}"
+MTP_FILE="${MTP_FILE:-off}"
 MMPROJ_FILE="${MMPROJ_FILE:-}"
 MMPROJ_DEVICE="${MMPROJ_DEVICE:-cpu}"
 
@@ -52,16 +54,18 @@ GPU_HIP_IDS="${GPU_HIP_IDS:-1,3}"
 DTYPE="${DTYPE:-int8}"
 KV_TOKENS="${KV_TOKENS:-}"
 KV_DEFAULT="${KV_DEFAULT:-32768}"
+SERVE_KV_TOKENS="${SERVE_KV_TOKENS:-4194304}"
 UBATCH="${UBATCH:-512}"
 N_CPU_MOE="${N_CPU_MOE:-0}"
-TENSOR_WIDTH="${TENSOR_WIDTH:-1}"
-KV_HOST="${KV_HOST:-0}"
-KV_TYPE="${KV_TYPE:-}"
+TENSOR_WIDTH="${TENSOR_WIDTH:-2}"
+KV_HOST="${KV_HOST:-1}"
+KV_TYPE="${KV_TYPE:-int8}"
 LOAD_MODE="${LOAD_MODE:-auto}"
 PORT="${PORT:-8090}"
-CTX_SIZE="${CTX_SIZE:-32768}"
-HOST_CACHE="${HOST_CACHE:-8g}"
-MAX_SEQS="${MAX_SEQS:-1}"
+CTX_SIZE="${CTX_SIZE:-524288}"
+HOST_CACHE="${HOST_CACHE:-16g}"
+MAX_SEQS="${MAX_SEQS:-8}"
+STATE_CHECKPOINTS="${STATE_CHECKPOINTS:-32}"
 PASSES="${PASSES:-}"
 IMAGE_MAX_TOKENS="${IMAGE_MAX_TOKENS:-}"
 
@@ -93,12 +97,14 @@ MODEL_IN_CONTAINER="/models/${HOST_SUB}${MODEL_FILE}"
 MTP_PATH=""
 if [[ "$MTP_FILE" == "off" ]]; then
   :
+elif [[ "$MTP_FILE" == "auto" ]]; then
+  if [[ -f "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" ]]; then
+    check_size "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" 3530492736 "MTP sidecar"
+    MTP_PATH="/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+  fi
 elif [[ -n "$MTP_FILE" ]]; then
   check_size "${MODEL_HOST_DIR}/${MTP_FILE}" 3530492736 "MTP sidecar"
   MTP_PATH="/models/${MTP_FILE}"
-elif [[ -f "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" ]]; then
-  check_size "${MODEL_HOST_DIR}/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" 3530492736 "MTP sidecar"
-  MTP_PATH="/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 fi
 # With the MTP block on card 1, 21/19 balances the two cards and more than triples the fitted KV pool.
 if [[ -z "${LAYER_SHARES:-}" ]]; then
@@ -232,16 +238,13 @@ case "$cmd" in
       "${COMMON[@]}" --kv-tokens "${KV_TOKENS:-$KV_DEFAULT}" "$@"
     ;;
   serve)
-    kv=()
-    if [[ -n "$KV_TOKENS" ]]; then
-      kv=(--kv-tokens "$KV_TOKENS")
-    fi
+    serve_kv="${KV_TOKENS:-$SERVE_KV_TOKENS}"
     extra=()
     if [[ -n "$PASSES" ]]; then extra=(--passes "$PASSES"); fi
     run_llmx serve "$MODEL_IN_CONTAINER" \
-      "${COMMON[@]}" "${MMPROJ_ARGS[@]}" "${kv[@]}" "${extra[@]}" \
+      "${COMMON[@]}" "${MMPROJ_ARGS[@]}" --kv-tokens "$serve_kv" "${extra[@]}" \
       --host 0.0.0.0 --port "$PORT" --no-auth \
-      --ctx-size "$CTX_SIZE" --max-seqs "$MAX_SEQS" --state-checkpoints 0 \
+      --ctx-size "$CTX_SIZE" --max-seqs "$MAX_SEQS" --state-checkpoints "$STATE_CHECKPOINTS" \
       --host-cache-bytes "$HOST_CACHE" "$@"
     ;;
   raw)

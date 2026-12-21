@@ -1,11 +1,13 @@
 # NemoChonk-Nano-95B-A7B-Preview UD-Q4_K_XL on two 32 GB gfx906 cards
 
 Deployment recipe for running `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`
-with the default `UD-Q4_K_XL` target, its Q8_0 MTP sidecar and Pixtral
-`mmproj` on the two 32 GB MI60/MI50 cards of host `ai` (ROCm/HIP devices 1 and
-3). `UD-Q8_K_XL` is still supported with `MODEL_FILE`. The Pixtral vision tower
-runs on the CPU with `--mmproj-device cpu`, so it takes no VRAM from the text
-model.
+with the default `UD-Q4_K_XL` target and Pixtral `mmproj` on the two 32 GB
+MI60/MI50 cards of host `ai` (ROCm/HIP devices 1 and 3). `UD-Q8_K_XL` is still
+supported with `MODEL_FILE`; the Q8_0 MTP sidecar is optional and off by
+default (`MTP_FILE=auto` or a filename enables it). The default server uses
+tensor parallel over both cards, int8 KV in pinned host memory, 512k context
+per chat, 8 parallel requests, and the Pixtral vision tower on the CPU with
+`--mmproj-device cpu`, so vision takes no VRAM from the text model.
 
 ## Files and sizes
 
@@ -19,11 +21,12 @@ sit in a subdirectory):
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | 3,858,659,584 | remainder |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | optional larger target: BF16 trunk + MXFP4 experts |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
-| `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,492,736 | MTP block; its private `token_embd`/`output` copies are unused |
+| `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,492,736 | optional MTP block (off by default); its private `token_embd`/`output` copies are unused |
 | `mmproj-BF16.gguf` or `mmproj-F16.gguf` | 3,375,479,264 / 3,339,516,384 | Pixtral tower, run on CPU |
 
-The launcher checks either target's two shard sizes and uses the same MTP
-sidecar and mmproj. `UD-Q4_K_XL` is the default; select `UD-Q8_K_XL` with
+The launcher checks either target's two shard sizes and auto-detects the
+mmproj; the MTP sidecar is only used when requested. `UD-Q4_K_XL` is the
+default; select `UD-Q8_K_XL` with
 `MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf`.
 
 `UD-Q4_K_XL` is 49.72 GiB of weights (53,382,844,864 bytes): Q8_0 trunk and
@@ -99,53 +102,47 @@ binary, entrypoint `llmx`). The build is CPU-only; it needs no GPU.
 
 ## Run
 
-`run-llmx.sh` checks the shard sizes, auto-detects the MTP sidecar and
-`mmproj-BF16.gguf`/`mmproj-F16.gguf`, stops `strata-gfx906` while llmx runs,
-waits for the two 32 GB cards to free their VRAM, runs the
-`llmx-gfx906:local` Docker image with `HIP_VISIBLE_DEVICES=1,3` and the model
-directory mounted read-only, publishes port 8090, and restarts Strata on exit.
+`run-llmx.sh` checks the shard sizes, auto-detects `mmproj-BF16.gguf`/
+`mmproj-F16.gguf`, stops `strata-gfx906` while llmx runs, waits for the two
+32 GB cards to free their VRAM, runs the `llmx-gfx906:local` Docker image with
+`HIP_VISIBLE_DEVICES=1,3` and the model directory mounted read-only, publishes
+port 8090, and restarts Strata on exit.
 
 ```sh
-# Text only, layer split 20/20
+# Text only (defaults: Q4_K_XL, TP2, int8 KV in host memory, no MTP)
 contrib/gfx906-nemochonk-q8/run-llmx.sh generate "The capital of France is" --temp 0 -n 32 --verbose
 
-# Benchmark
+# Benchmark (same defaults)
 contrib/gfx906-nemochonk-q8/run-llmx.sh bench -p 512 -n 128
 
-# Server on port 8090; images are encoded on the CPU
+# Default server on port 8090: 512k context per chat, 8 parallel,
+# 4M-token host KV pool (8 x 512k), int8 KV, vision on CPU, no MTP
 contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 
-# Tensor parallel over both cards (one tensor group, no layer split)
-TENSOR_WIDTH=2 contrib/gfx906-nemochonk-q8/run-llmx.sh bench -p 512 -n 128
-
-# Tensor parallel, 128k context and host-backed streaming KV cache
-KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=131072 KV_TOKENS=131200 UBATCH=256 \
+# Optional 1M per-chat limit with a smaller shared pool (the 8-parallel
+# default pool is 4M tokens; 8 x 1M would need ~129 GiB of KV alone)
+CTX_SIZE=1048576 SERVE_KV_TOKENS=6291456 \
   contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 
-# Tensor parallel with int8 K and V caches (about half the KV bytes)
-KV_TYPE=int8 TENSOR_WIDTH=2 CTX_SIZE=131072 KV_TOKENS=131200 UBATCH=256 \
-  contrib/gfx906-nemochonk-q8/run-llmx.sh serve
-
-# int8 KV cache in host memory for the full 1M-token context
-KV_TYPE=int8 KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=1048576 UBATCH=256 \
-  contrib/gfx906-nemochonk-q8/run-llmx.sh serve
+# Optional MTP for single-stream use (not for parallel serving)
+MTP_FILE=auto contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 ```
 
 Defaults: `MODEL_FILE` is the `UD-Q4_K_XL` target shard 1 (set
 `MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf`
-for the BF16-trunk target); `--layer-shares 21,19` with the MTP sidecar and `20,20` without it
-(ignored when `TENSOR_WIDTH=2`); `--dtype int8 --ubatch 512 --n-cpu-moe 0
---load-mode auto --kv-tokens 32768` for `generate`/`bench`; `serve` lets the
-fit size the KV pool with `--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`.
-`KV_HOST=1` adds `--kv-host` and keeps the KV cache in pinned host memory.
-`KV_TYPE=int8` (or `f32`/`native`) sets both `--cache-type-k` and
-`--cache-type-v`.
-If the MTP sidecar or an mmproj is present it is added automatically; set
-`MTP_FILE=off` or `MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts
-the encoder on the embedding device instead of the CPU. Override `DTYPE`,
-`MODEL_FILE`, `UBATCH`, `LAYER_SHARES`, `TENSOR_WIDTH`, `KV_HOST`, `KV_TYPE`, `KV_TOKENS`,
-`CTX_SIZE`, `MAX_SEQS`, `PASSES`, `PORT` and `IMAGE_MAX_TOKENS` through the
-environment.
+for the BF16-trunk target); `MTP_FILE=off`, `MMPROJ_DEVICE=cpu`,
+`DTYPE=int8`, `TENSOR_WIDTH=2`, `UBATCH=512`, `KV_TYPE=int8`, `KV_HOST=1`,
+`--n-cpu-moe 0`, `--load-mode auto`. For `generate`/`bench`, `KV_TOKENS`
+defaults to 32768. For `serve`, the defaults are `CTX_SIZE=524288` (512k per
+chat), `MAX_SEQS=8`, `SERVE_KV_TOKENS=4194304` (4M tokens = 8 x 512k, 64.5 GiB
+of host KV + 16 GiB host cache), `STATE_CHECKPOINTS=32` and `HOST_CACHE=16g`.
+`KV_TOKENS` overrides `SERVE_KV_TOKENS` for serve too. `KV_HOST=0` switches
+back to device-backed KV (limited to ~460k tokens at 8 parallel), and
+`KV_TYPE=f16`/`f32`/`native` overrides int8. Override `DTYPE`, `MODEL_FILE`,
+`MTP_FILE`, `MMPROJ_FILE`, `MMPROJ_DEVICE`, `UBATCH`, `LAYER_SHARES`,
+`TENSOR_WIDTH`, `KV_HOST`, `KV_TYPE`, `KV_TOKENS`, `SERVE_KV_TOKENS`,
+`CTX_SIZE`, `MAX_SEQS`, `STATE_CHECKPOINTS`, `HOST_CACHE`, `PASSES`, `PORT`
+and `IMAGE_MAX_TOKENS` through the environment.
 
 ## Measured on host `ai`
 
@@ -460,6 +457,48 @@ do not fit a 32768-token resident pool; the depth-16k p4 `pp4096` ran with
 shared prefix reuse.) The resident cache is worth it only if 32k context is enough;
 with the required 1M context per chat/parallel, keep the streamed host KV
 (`KV_HOST=1 KV_TOKENS=1048576`).
+
+#### Default 512k context / 8 parallel configuration
+
+The default server serves 8 parallel chats with a 512k context limit each
+(`CTX_SIZE=524288`, `MAX_SEQS=8`), a 4M-token host KV pool
+(`SERVE_KV_TOKENS=4194304` = 8 x 512k, 64.52 GiB), int8 K/V, `KV_HOST=1`,
+`UBATCH=512`, 32 state checkpoints, vision on the CPU and MTP off. Host KV is
+mandatory: device-backed KV fits only 471,104 tokens at p4 / 459,712 at p8 with
+`UBATCH=512` (and 348,160 / 339,008 with `UBATCH=1024`; 193,536 with
+`UBATCH=2048` p4), far below 512k x 8. Eight simultaneous 1M chats would need
+8,388,608 KV tokens (~129 GiB) and are refused on this 115 GiB host; the largest
+pool that fits with an 8 GiB host cache is 6,291,456 tokens (96.77 GiB host
+KV), which is enough for six 1M chats or eight shorter ones.
+
+`UBATCH=512` leaves ~2.2 GiB VRAM headroom per card with the 4M pool and fits
+even with a small second process on a 32 GB card. With both cards free,
+`UBATCH=640`/`768` also fit (1.55 / 0.92 GiB headroom) and speed prefill:
+p8 0k `pp4096` is 1109.2 / 1164.5 tok/s against 1066.3 at 512, and 64k is
+709.1 / 702.0 against 678.4; decode is unchanged (~295 tok/s at 0k, ~160 tok/s
+at 64k). `UBATCH=1024` does not fit with 8 parallel requests.
+
+Measured with the default 4M pool, int8 host KV, vision CPU, MTP off, p8 server
+(8 parallel, and 4 parallel on the same server):
+
+| Depth | p8 `pp4096` tok/s | p8 `tg1024` wall / steady | p8_4 `pp4096` tok/s | p8_4 `tg1024` wall / steady |
+| ---: | ---: | ---: | ---: | ---: |
+| 0k | 1066.3 | 293.4 / 300.9 | 1049.7 | 199.0 / 204.1 |
+| 32k | 785.4 | 184.9 / 191.0 | 752.4 | 115.5 / 120.9 |
+| 64k | 678.4 | 161.1 / 166.2 | 639.2 | 96.2 / 100.1 |
+| 128k | 522.1 | 113.1 / 116.6 | 514.5 | 67.6 / 69.7 |
+| 256k | 366.8 | 71.2 / 75.4 | 359.3 | 40.6 / 41.6 |
+| 512k | 225.8 | 16.3 / 21.2 | 223.4 | 17.0 / 21.6 |
+
+Prefill is shared/serialized across concurrent requests, so p8 and p8_4 are
+nearly identical there. Decode scales with parallel requests up to ~256k (p8
+is ~1.8x p8_4), but at the 512k limit eight parallel requests no longer beat
+four: aggregate steady decode is ~21 tok/s in both cases, while p8 per-request
+rates become uneven (3.1-6.2 tok/s against 5.1-6.2 for p8_4). The default
+therefore keeps 8 parallel for shorter conversations, with 512k available per
+chat; at full 512k contexts the host-KV path is already saturated with four
+requests. Earlier p4 vs p8_4 runs at 0k/32k/64k showed the same pattern:
+decode was equal (+/-1-2%) and p8_4 prefill was ~3-5% lower than p4.
 
 ### Parallel requests (p4 / p8) and MTP
 
