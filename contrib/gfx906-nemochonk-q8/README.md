@@ -1,10 +1,11 @@
-# NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL on two 32 GB gfx906 cards
+# NemoChonk-Nano-95B-A7B-Preview UD-Q4_K_XL on two 32 GB gfx906 cards
 
 Deployment recipe for running `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`
-`UD-Q8_K_XL` with its Q8_0 MTP sidecar and Pixtral `mmproj` on the two 32 GB
-MI60/MI50 cards of host `ai` (ROCm/HIP devices 1 and 3). The Pixtral vision
-tower runs on the CPU with `--mmproj-device cpu`, so it takes no VRAM from the
-text model.
+with the default `UD-Q4_K_XL` target, its Q8_0 MTP sidecar and Pixtral
+`mmproj` on the two 32 GB MI60/MI50 cards of host `ai` (ROCm/HIP devices 1 and
+3). `UD-Q8_K_XL` is still supported with `MODEL_FILE`. The Pixtral vision tower
+runs on the CPU with `--mmproj-device cpu`, so it takes no VRAM from the text
+model.
 
 ## Files and sizes
 
@@ -14,29 +15,33 @@ sit in a subdirectory):
 
 | File | Bytes | Notes |
 | --- | ---: | --- |
-| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | 40 layers, BF16 trunk + MXFP4 experts |
-| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
-| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | 49,524,185,280 | optional smaller target: Q8_0 trunk + MXFP4 experts |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | 49,524,185,280 | **default** target: Q8_0 trunk + MXFP4 experts |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | 3,858,659,584 | remainder |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` | 49,963,182,176 | optional larger target: BF16 trunk + MXFP4 experts |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf` | 8,061,577,568 | remainder |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,492,736 | MTP block; its private `token_embd`/`output` copies are unused |
 | `mmproj-BF16.gguf` or `mmproj-F16.gguf` | 3,375,479,264 / 3,339,516,384 | Pixtral tower, run on CPU |
 
-`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
-selects the Q4_K_XL target; the launcher checks either target's two shard
-sizes and uses the same MTP sidecar and mmproj.
+The launcher checks either target's two shard sizes and uses the same MTP
+sidecar and mmproj. `UD-Q4_K_XL` is the default; select `UD-Q8_K_XL` with
+`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf`.
 
-The target is 54.02 GiB of weights (embedding + output head 3.00 GiB, 40 layers
-51.02 GiB). The MTP block adds about 1.68 GiB once its duplicate globals are
-not loaded. With the vision encoder on the CPU, the GPU weights are about
-55.7 GiB of the 63.5 GiB free across both cards. A 20/20 layer split gives
-about 27.0 GiB on card 0 (embedding side) and 28.7 GiB on card 1 (output head +
-MTP block), leaving room for activations, scratch and KV. KV is about 8 KiB per
-token, so long contexts fit; the server auto-fits the pool.
+`UD-Q4_K_XL` is 49.72 GiB of weights (53,382,844,864 bytes): Q8_0 trunk and
+embedding/head with the same MXFP4 routed experts. `UD-Q8_K_XL` is 54.02 GiB
+(embedding + output head 3.00 GiB, 40 layers 51.02 GiB) with a BF16 trunk.
+The MTP block adds about 1.68 GiB once its duplicate globals are not loaded.
+With the vision encoder on the CPU and TP2, `UD-Q4_K_XL` uses 25.86 GiB per
+member without MTP (26.72 GiB with the Q8_0 MTP sidecar). A 20/20 layer split
+gives about 27.0 GiB on card 0 (embedding side) and 28.7 GiB on card 1 (output
+head + MTP block) for `UD-Q8_K_XL`; KV is about 8 KiB per token at f16, so
+long contexts fit and the server auto-fits the pool.
 
-The Q8_K_XL file uses BF16, F32, Q8_0 (MTP sidecar) and MXFP4 (routed experts)
-weights. All are in the ROCm gfx906 kernel table. The four NemoChonk-only ops
+The Q8_0 trunk/head and the Q8_0 MTP sidecar take the gfx906 block-int8 dot
+paths; the routed experts are MXFP4 in both files. The four NemoChonk-only ops
 (`delta_product`, `norm_gate_first`, `clamped_relu_sq`, `logit_bias_routing`)
-are implemented in the GPU core.
+are implemented in the GPU core. The shared-key indexer and top-k optimizations
+apply to both targets; the BF16 wide tile (`llmx_bf16_tile_wide`) applies only
+to the optional BF16-trunk `UD-Q8_K_XL`, not to the default Q4_K_XL.
 
 ## Engine changes in this fork
 
@@ -126,7 +131,9 @@ KV_TYPE=int8 KV_HOST=1 TENSOR_WIDTH=2 CTX_SIZE=1048576 UBATCH=256 \
   contrib/gfx906-nemochonk-q8/run-llmx.sh serve
 ```
 
-Defaults: `--layer-shares 21,19` with the MTP sidecar and `20,20` without it
+Defaults: `MODEL_FILE` is the `UD-Q4_K_XL` target shard 1 (set
+`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf`
+for the BF16-trunk target); `--layer-shares 21,19` with the MTP sidecar and `20,20` without it
 (ignored when `TENSOR_WIDTH=2`); `--dtype int8 --ubatch 512 --n-cpu-moe 0
 --load-mode auto --kv-tokens 32768` for `generate`/`bench`; `serve` lets the
 fit size the KV pool with `--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`.
@@ -136,11 +143,13 @@ fit size the KV pool with `--ctx-size 32768 --max-seqs 1 --state-checkpoints 0`.
 If the MTP sidecar or an mmproj is present it is added automatically; set
 `MTP_FILE=off` or `MMPROJ_FILE=off` to leave it out. `MMPROJ_DEVICE=auto` puts
 the encoder on the embedding device instead of the CPU. Override `DTYPE`,
-`UBATCH`, `LAYER_SHARES`, `TENSOR_WIDTH`, `KV_HOST`, `KV_TYPE`, `KV_TOKENS`,
+`MODEL_FILE`, `UBATCH`, `LAYER_SHARES`, `TENSOR_WIDTH`, `KV_HOST`, `KV_TYPE`, `KV_TOKENS`,
 `CTX_SIZE`, `MAX_SEQS`, `PASSES`, `PORT` and `IMAGE_MAX_TOKENS` through the
 environment.
 
 ## Measured on host `ai`
+
+### UD-Q8_K_XL target (optional)
 
 NemoChonk-Nano UD-Q8_K_XL, 2x32 GB gfx906, `--layer-shares 20,20`,
 `--dtype int8`, `--ubatch 512`, `--load-mode auto`, Q8_0 MTP sidecar and
@@ -351,11 +360,10 @@ with the same model and `KV_HOST=1`: `bench -p 512` 945 tok/s and `-p 4096`
 against exact 414 tok/s (40.1 s). Greedy outputs at depth 0 and 4k match the
 previous relaxed build; the default exact path is unchanged.
 
-### UD-Q4_K_XL target
+### UD-Q4_K_XL target (default)
 
-`MODEL_FILE=NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
-runs the smaller target: Q8_0 trunk and embedding/head with the same MXFP4
-routed experts, 25.86 GiB weights per member in the TP2 full-1M host-KV setup
+The default target is Q8_0 trunk and embedding/head with the same MXFP4 routed
+experts: 25.86 GiB weights per member in the TP2 full-1M host-KV setup
 (0.25 GiB cache, 2.84 GiB scratch, 31.70 GiB free), leaving about 2.75 GiB of
 fit headroom (~3 GiB free per card by `rocm-smi`). With the Q8_0 MTP sidecar
 it is 26.72 GiB weights, 0.45 GiB cache and 3.19 GiB scratch, so MTP fits at
@@ -376,15 +384,82 @@ vision), Q4_K_XL against Q8_K_XL:
 
 The 64k prompt warm-up also drops from ~141 s to ~80 s (833 tok/s). The Q8_0
 trunk weights take the int8-dot paths instead of the exact BF16/F32 staged
-matmuls, which is where the prefill gain comes from.
+matmuls, which is where the prefill gain comes from. The shared-key indexer
+and top-k kernels apply to Q4_K_XL too; the BF16 wide tile does not (its trunk
+is Q8_0, not BF16). In the Q4 `pp512` profile the leading kernels are
+`llmx_q8_0_tile8_tall` (22.1%), `llmx_gated_delta_product` (9.7%),
+`llmx_mxfp4_routed_tile8` (8.4%), `llmx_group_shares` (8.2%),
+`llmx_mxfp4_routed_stream32_8` (6.6%), `llmx_sparse_attention_i8_g8_phased`
+(6.4%) and `llmx_matmul_rows_f32` (5.8%).
 
-With the Q8_0 MTP sidecar on the same full-1M setup, 128-token completions:
-p4 depth 0 is 215.1 tok/s aggregate against 213.7 without MTP (drafted 366,
-kept 253), p8 depth 0 298.8 against 314.1 (drafted 27, kept 23); at depth 64k
-p4 is 96.4 against 102.8 (drafted 38, kept 26) and p8 149.4 against 173.5
-(drafted 31, kept 29). MTP therefore fits comfortably with Q4_K_XL but does
-not raise aggregate throughput at p4/p8; keep `MTP_FILE=off` for parallel
-serving and use MTP for single-stream chat.
+#### MTP with Q4_K_XL (checked)
+
+MTP fits comfortably with Q4_K_XL but does **not** help parallel p4/p8
+serving; keep `MTP_FILE=off` for parallel serving and use MTP for single-stream
+chat. With the Q8_0 MTP sidecar on the same full-1M setup, 128-token
+completions: p4 depth 0 is 215.1 tok/s aggregate against 213.7 without MTP
+(drafted 366, kept 253), p8 depth 0 298.8 against 314.1 (drafted 27, kept 23);
+at depth 64k p4 is 96.4 against 102.8 (drafted 38, kept 26) and p8 149.4
+against 173.5 (drafted 31, kept 29). With `--draft-max 1` p4 is 204 and p8
+282 tok/s.
+
+This is not a scheduler bug: the price rule deliberately rests MTP at p4/p8.
+Forced always-draft p8 (`--draft-max 3`, 128 tokens) gave 195.7 tok/s wall
+(216 steady), with 1028 drafts fed and 669 kept (65%); each verify pass carries
+32 rows (8 requests x 4 rows) and takes ~86 ms against ~25 ms for a plain
+8-row pass. The 32-row verify costs 3.46x a plain pass for at most 4x tokens,
+so even a free draft chain would only reach ~277 tok/s with 65% acceptance.
+The reason is NemoChonk's 28 routed-MoE layers (512 experts, top-10): each
+verify row routes to mostly different experts, so extra rows read nearly fresh
+expert weights instead of reusing the shared trunk weights. A single stream
+wins because its plain 1-row pass is dominated by fixed weight reads (MTP
+bench decode 104.6 tok/s against 67.8 forced plain); at p8 the plain 8-row
+pass already amortizes the trunk. Allowing graph runs for generated verify
+rows (up to 64 rows) was also tested and changed nothing, confirming the
+bottleneck is device compute/expert memory, not launch overhead.
+
+#### Larger prefill batch (`UBATCH=1024`)
+
+With Q4_K_XL and no MTP, `UBATCH=1024` fits the full 1M host-KV server:
+25.86 GiB weights + 0.25 GiB cache + 5.36 GiB activations/scratch = 31.47 GiB
+of 31.67 GiB free (~0.20 GiB fit headroom). `UBATCH=2048` and `4096` do not
+fit, and MTP with `UBATCH=1024` does not fit either (keep `UBATCH=512` with
+MTP). Same setup as the table above, p4/p8 at `UBATCH=1024`:
+
+| Workload | Depth | UBATCH=512 p4 | UBATCH=1024 p4 | UBATCH=512 p8 | UBATCH=1024 p8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pp4096` (tok/s) | 0 | 1124.5 | **1187.2** | 1111.3 | **1163.4** |
+| | 16k | 904.3 | **955.7** | 835.5 | **927.3** |
+| | 64k | 687.0 | **695.5** | 675.1 | **697.1** |
+| `tg512` (tok/s) | 0 | 213.7 | 213.5 | 314.1 | 315.0 |
+| | 16k | 145.0 | 144.2 | 230.5 | 233.7 |
+| | 64k | 102.8 | 102.0 | 173.5 | 171.4 |
+
+`UBATCH=1024` buys ~5-11% prefill at depth 0/16k and 1-3% at 64k, and leaves
+decode unchanged, at the cost of only ~0.20 GiB fit headroom and no room for
+MTP. Keep 512 when MTP is loaded or when more VRAM reserve is wanted.
+
+#### Resident (device-backed) KV at 32k
+
+With `KV_HOST=0 KV_TYPE=int8 KV_TOKENS=32768 CTX_SIZE=1048576` (device-backed
+32k KV pool, `MAX_SEQS=8`, 8 state checkpoints, `UBATCH=512`, no MTP), the fit
+is 25.86 GiB weights + 0.53 GiB cache + 0.84 GiB scratch = 27.23 GiB of
+31.71 GiB free. It is noticeably faster than the streamed 1M host-KV config
+for contexts that fit in 32k, but it caps the request/context limit at 32768
+tokens and cannot serve the 64k/1M streamed workloads:
+
+| Workload | Depth | Streamed 1M p4 | Resident 32k p4 | Streamed 1M p8 | Resident 32k p8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tg512` (tok/s) | 0 | 213.7 | **220.2** | 314.1 | **321.4** |
+| | 16k | 145.0 | **197.2** | 230.5 | **290.1** |
+| `pp4096` (tok/s) | 0 | 1124.5 | **1465.8** | 1111.3 | - |
+| | 16k | 904.3 | **1529.3** | 835.5 | - |
+
+(The p8 `pp4096` cells and the depth-16k p8 `pp4096` are skipped because they
+do not fit a 32768-token resident pool; the depth-16k p4 `pp4096` ran with
+shared prefix reuse.) The resident cache is worth it only if 32k context is enough;
+with the required 1M context per chat/parallel, keep the streamed host KV
+(`KV_HOST=1 KV_TOKENS=1048576`).
 
 ### Parallel requests (p4 / p8) and MTP
 

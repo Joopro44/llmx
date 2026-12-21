@@ -15,7 +15,7 @@
 #
 # Environment overrides:
 #   MODEL_HOST_DIR    host directory holding the Q8_K_XL / Q4_K_XL shards (default /opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF)
-#   MODEL_FILE        target shard 1 name (default UD-Q8_K_XL; set UD-Q4_K_XL for the smaller target)
+#   MODEL_FILE        target shard 1 name (default UD-Q4_K_XL; set UD-Q8_K_XL for the larger target)
 #   MODEL_REL_DIR     optional subdirectory of the shards (default empty: files sit directly in MODEL_HOST_DIR)
 #   MTP_FILE          MTP sidecar name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
 #   MMPROJ_FILE       mmproj name inside MODEL_HOST_DIR (empty: auto-detect, "off": none)
@@ -40,7 +40,7 @@ set -euo pipefail
 
 MODEL_HOST_DIR="${MODEL_HOST_DIR:-/opt/models/NemoChonk-Nano-95B-A7B-Preview-GGUF}"
 MODEL_REL_DIR="${MODEL_REL_DIR:-}"
-MODEL_FILE="${MODEL_FILE:-NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf}"
+MODEL_FILE="${MODEL_FILE:-NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
 MTP_FILE="${MTP_FILE:-}"
 MMPROJ_FILE="${MMPROJ_FILE:-}"
 MMPROJ_DEVICE="${MMPROJ_DEVICE:-cpu}"
